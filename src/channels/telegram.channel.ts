@@ -1,5 +1,6 @@
 import { Bot, InputFile, type Context } from 'grammy';
 import type { Logger } from 'pino';
+import { AgentOrchestrator } from '../core/orchestrator.js';
 import type {
   IncomingMessage,
   OutgoingMessage,
@@ -106,12 +107,16 @@ export class TelegramChannel implements ChannelAdapter {
     }
   }
 
-  private async sendVoiceReply(chatId: string, text: string): Promise<void> {
+  private async sendVoiceReply(
+    chatId: string,
+    text: string,
+    scopedUserId: string
+  ): Promise<void> {
     if (!this.voiceService) return;
 
     try {
       await this.bot.api.sendChatAction(chatId, 'record_voice').catch(() => {});
-      const audio = await this.voiceService.synthesizeSpeech(text);
+      const audio = await this.voiceService.synthesizeSpeech(text, scopedUserId);
       await this.bot.api.sendAudio(
         chatId,
         new InputFile(audio.buffer, audio.fileName),
@@ -121,7 +126,12 @@ export class TelegramChannel implements ChannelAdapter {
         }
       );
       this.logger.info(
-        { chatId, bytes: audio.buffer.length, mimeType: audio.mimeType },
+        {
+          chatId,
+          scopedUserId,
+          bytes: audio.buffer.length,
+          mimeType: audio.mimeType,
+        },
         '[TG-VOICE] Sent audio reply on Telegram'
       );
     } catch (err) {
@@ -186,7 +196,25 @@ export class TelegramChannel implements ChannelAdapter {
       );
     });
 
-    // 5. Text Message Handler
+    // 5. Built-in /voice command (configure language, TTS provider/model/voice, STT model, mode)
+    this.bot.command('voice', async (ctx) => {
+      if (!this.voiceService) {
+        await ctx.reply('⚠️ El servicio de voz no está habilitado.');
+        return;
+      }
+      const userId = String(ctx.from?.id ?? ctx.chat.id);
+      const scopedUserId = AgentOrchestrator.buildScopedUserId('telegram', userId);
+      const rawArgs = ctx.match ?? '';
+      const reply = this.voiceService.handleVoiceCommand(scopedUserId, rawArgs);
+      await this.sendMessage({
+        channel: 'telegram',
+        chatId: String(ctx.chat.id),
+        text: reply,
+        parseMode: 'Markdown',
+      });
+    });
+
+    // 6. Text Message Handler
     this.bot.on('message:text', async (ctx) => {
       await this.processUserTurn({
         ctx,
@@ -234,10 +262,15 @@ export class TelegramChannel implements ChannelAdapter {
         }
 
         const audioBuffer = Buffer.from(await fileResponse.arrayBuffer());
+        const scopedUserId = AgentOrchestrator.buildScopedUserId(
+          'telegram',
+          String(ctx.from?.id ?? chatId)
+        );
         const transcript = await this.voiceService.transcribeAudio({
           buffer: audioBuffer,
           mimeType,
           fileName: fileInfo.file_path.split('/').pop(),
+          userId: scopedUserId,
         });
 
         if (!transcript) {
@@ -322,13 +355,19 @@ export class TelegramChannel implements ChannelAdapter {
           replyToMessageId: incoming.id,
         });
 
+        const scopedUserId = AgentOrchestrator.buildScopedUserId(
+          'telegram',
+          incoming.userId
+        );
+
         if (
           this.voiceService?.shouldReplyWithAudio({
+            userId: scopedUserId,
             incomingWasAudio,
             userText: text,
           })
         ) {
-          await this.sendVoiceReply(incoming.chatId, replyText);
+          await this.sendVoiceReply(incoming.chatId, replyText, scopedUserId);
         }
       }
     } catch (err) {

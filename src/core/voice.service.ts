@@ -1,10 +1,12 @@
 import { GoogleGenAI } from '@google/genai';
 import type { Logger } from 'pino';
+import type { ThothDatabase } from '../storage/database.js';
+import type { TTSProviderType, VoiceReplyMode } from './types.js';
 
-export type VoiceReplyMode = 'on_voice' | 'always' | 'never';
-export type TTSProviderType = 'google' | 'groq';
+export type { TTSProviderType, VoiceReplyMode };
 
 export interface VoiceServiceOptions {
+  db?: ThothDatabase;
   groqApiKey?: string;
   groqBaseUrl?: string;
   groqSttModel?: string;
@@ -13,9 +15,33 @@ export interface VoiceServiceOptions {
   ttsProvider: TTSProviderType;
   groqTtsModel?: string;
   groqTtsVoice?: string;
+  openaiApiKey?: string;
+  openaiTtsModel?: string;
+  openaiTtsVoice?: string;
+  elevenLabsApiKey?: string;
+  elevenLabsVoiceId?: string;
+  elevenLabsModelId?: string;
   voiceReplyMode: VoiceReplyMode;
   language: string;
   logger: Logger;
+}
+
+export interface EffectiveVoiceSettings {
+  language: string;
+  ttsProvider: TTSProviderType;
+  ttsModel: string;
+  ttsVoice: string;
+  sttModel: string;
+  voiceReplyMode: VoiceReplyMode;
+}
+
+export interface VoiceSettingsPatch {
+  language?: string;
+  ttsProvider?: TTSProviderType;
+  ttsModel?: string;
+  ttsVoice?: string;
+  sttModel?: string;
+  voiceReplyMode?: VoiceReplyMode;
 }
 
 export interface SynthesizedAudio {
@@ -27,68 +53,367 @@ export interface SynthesizedAudio {
 const VOICE_REQUEST_REGEX =
   /\b(en audio|con audio|por audio|manda(?:me)? un audio|envia(?:me)? un audio|responde(?:me)? (?:con|en|por) (?:audio|voz)|nota de voz|mensaje de voz|voice note|reply with audio|speak to me|hablame)\b/i;
 
+export const SUPPORTED_VOICE_LANGUAGES: Record<string, string> = {
+  auto: 'Detección automática (STT) / Español (TTS)',
+  es: 'Español (Estándar)',
+  'es-AR': 'Español (Argentina)',
+  'es-MX': 'Español (México)',
+  'es-ES': 'Español (España)',
+  'es-US': 'Español (Estados Unidos)',
+  en: 'English (US)',
+  'en-US': 'English (US)',
+  'en-GB': 'English (UK)',
+  'pt-BR': 'Português (Brasil)',
+  pt: 'Português',
+  fr: 'Français',
+  it: 'Italiano',
+  de: 'Deutsch',
+  ja: '日本語',
+};
+
+export const GROQ_ORPHEUS_VOICES = [
+  'troy',
+  'diana',
+  'hannah',
+  'autumn',
+  'austin',
+  'daniel',
+] as const;
+
+export const OPENAI_TTS_VOICES = [
+  'alloy',
+  'ash',
+  'coral',
+  'echo',
+  'fable',
+  'nova',
+  'onyx',
+  'sage',
+  'shimmer',
+] as const;
+
 export class VoiceService {
+  private readonly db?: ThothDatabase;
   private readonly groqApiKey: string;
   private readonly groqBaseUrl: string;
-  private readonly groqSttModel: string;
+  private readonly defaultGroqSttModel: string;
   private readonly geminiApiKey: string;
   private readonly geminiModel: string;
-  private readonly ttsProvider: TTSProviderType;
-  private readonly groqTtsModel: string;
-  private readonly groqTtsVoice: string;
-  public readonly voiceReplyMode: VoiceReplyMode;
-  private readonly language: string;
+  private readonly defaultTtsProvider: TTSProviderType;
+  private readonly defaultGroqTtsModel: string;
+  private readonly defaultGroqTtsVoice: string;
+  private readonly openaiApiKey: string;
+  private readonly defaultOpenaiTtsModel: string;
+  private readonly defaultOpenaiTtsVoice: string;
+  private readonly elevenLabsApiKey: string;
+  private readonly defaultElevenLabsVoiceId: string;
+  private readonly defaultElevenLabsModelId: string;
+  public readonly defaultVoiceReplyMode: VoiceReplyMode;
+  private readonly defaultLanguage: string;
   private readonly logger: Logger;
   private cachedGroqWhisperModels: string[] | null = null;
 
   constructor(options: VoiceServiceOptions) {
+    this.db = options.db;
     this.groqApiKey = (options.groqApiKey ?? '').trim();
     this.groqBaseUrl = (
       options.groqBaseUrl ?? 'https://api.groq.com/openai/v1'
     ).replace(/\/+$/, '');
-    this.groqSttModel = (options.groqSttModel ?? 'whisper-large-v3-turbo').trim();
+    this.defaultGroqSttModel = (
+      options.groqSttModel ?? 'whisper-large-v3-turbo'
+    ).trim();
     this.geminiApiKey = (options.geminiApiKey ?? '').trim();
     this.geminiModel = (options.geminiModel ?? 'gemini-2.5-flash').trim();
-    this.ttsProvider = options.ttsProvider;
-    this.groqTtsModel = (options.groqTtsModel ?? 'canopylabs/orpheus-v1-english').trim();
-    this.groqTtsVoice = (options.groqTtsVoice ?? 'troy').trim();
-    this.voiceReplyMode = options.voiceReplyMode;
-    this.language = (options.language || 'es').trim();
+    this.defaultTtsProvider = options.ttsProvider;
+    this.defaultGroqTtsModel = (
+      options.groqTtsModel ?? 'canopylabs/orpheus-v1-english'
+    ).trim();
+    this.defaultGroqTtsVoice = (options.groqTtsVoice ?? 'troy').trim();
+    this.openaiApiKey = (options.openaiApiKey ?? '').trim();
+    this.defaultOpenaiTtsModel = (
+      options.openaiTtsModel ?? 'gpt-4o-mini-tts'
+    ).trim();
+    this.defaultOpenaiTtsVoice = (options.openaiTtsVoice ?? 'nova').trim();
+    this.elevenLabsApiKey = (options.elevenLabsApiKey ?? '').trim();
+    this.defaultElevenLabsVoiceId = (
+      options.elevenLabsVoiceId ?? '21m00Tcm4TlvDq8ikWAM'
+    ).trim();
+    this.defaultElevenLabsModelId = (
+      options.elevenLabsModelId ?? 'eleven_multilingual_v2'
+    ).trim();
+    this.defaultVoiceReplyMode = options.voiceReplyMode;
+    this.defaultLanguage = (options.language || 'es').trim();
     this.logger = options.logger;
+  }
+
+  /**
+   * Returns effective voice/language settings for a user by merging SQLite overrides over `.env` defaults.
+   */
+  public getEffectiveSettings(userId?: string): EffectiveVoiceSettings {
+    const saved = userId ? this.db?.getUserVoicePreferences(userId) : null;
+    const provider: TTSProviderType =
+      saved?.ttsProvider ?? this.defaultTtsProvider;
+
+    const defaultModelForProvider = this.getDefaultModelForProvider(provider);
+    const defaultVoiceForProvider = this.getDefaultVoiceForProvider(provider);
+
+    return {
+      language: saved?.language ?? this.defaultLanguage,
+      ttsProvider: provider,
+      ttsModel: saved?.ttsModel ?? defaultModelForProvider,
+      ttsVoice: saved?.ttsVoice ?? defaultVoiceForProvider,
+      sttModel: saved?.sttModel ?? this.defaultGroqSttModel,
+      voiceReplyMode: saved?.voiceReplyMode ?? this.defaultVoiceReplyMode,
+    };
+  }
+
+  /**
+   * Updates per-user voice settings persistently in SQLite.
+   */
+  public updateUserSettings(
+    userId: string,
+    patch: VoiceSettingsPatch
+  ): EffectiveVoiceSettings {
+    if (!this.db) {
+      throw new Error('La base de datos no está disponible para guardar preferencias de voz.');
+    }
+
+    const sanitized: {
+      language?: string | null;
+      ttsProvider?: TTSProviderType | null;
+      ttsModel?: string | null;
+      ttsVoice?: string | null;
+      sttModel?: string | null;
+      voiceReplyMode?: VoiceReplyMode | null;
+    } = {};
+
+    if (patch.language !== undefined) {
+      sanitized.language = this.normalizeLanguageCode(patch.language);
+    }
+
+    if (patch.ttsProvider !== undefined) {
+      const normalizedProvider = patch.ttsProvider.trim().toLowerCase() as TTSProviderType;
+      if (!['google', 'groq', 'openai', 'elevenlabs'].includes(normalizedProvider)) {
+        throw new Error(
+          `Proveedor TTS no soportado: "${patch.ttsProvider}". Opciones: google, groq, openai, elevenlabs.`
+        );
+      }
+
+      if (normalizedProvider === 'openai' && !this.openaiApiKey) {
+        throw new Error(
+          'Para usar el proveedor de voz "openai" primero configurá OPENAI_API_KEY en tu archivo .env.'
+        );
+      }
+      if (normalizedProvider === 'elevenlabs' && !this.elevenLabsApiKey) {
+        throw new Error(
+          'Para usar el proveedor de voz "elevenlabs" primero configurá ELEVENLABS_API_KEY en tu archivo .env.'
+        );
+      }
+      if (normalizedProvider === 'groq' && !this.groqApiKey) {
+        throw new Error(
+          'Para usar el proveedor de voz "groq" primero configurá GROQ_API_KEY en tu archivo .env.'
+        );
+      }
+
+      sanitized.ttsProvider = normalizedProvider;
+
+      // Reset model/voice overrides to the new provider's defaults unless explicitly set in the same patch
+      if (patch.ttsModel === undefined) {
+        sanitized.ttsModel = this.getDefaultModelForProvider(normalizedProvider);
+      }
+      if (patch.ttsVoice === undefined) {
+        sanitized.ttsVoice = this.getDefaultVoiceForProvider(normalizedProvider);
+      }
+    }
+
+    if (patch.ttsModel !== undefined) {
+      sanitized.ttsModel = patch.ttsModel.trim();
+    }
+    if (patch.ttsVoice !== undefined) {
+      sanitized.ttsVoice = patch.ttsVoice.trim();
+    }
+    if (patch.sttModel !== undefined) {
+      sanitized.sttModel = patch.sttModel.trim();
+    }
+    if (patch.voiceReplyMode !== undefined) {
+      const mode = patch.voiceReplyMode.trim().toLowerCase() as VoiceReplyMode;
+      if (!['on_voice', 'always', 'never'].includes(mode)) {
+        throw new Error(
+          `Modo de respuesta por voz inválido: "${patch.voiceReplyMode}". Opciones: on_voice, always, never.`
+        );
+      }
+      sanitized.voiceReplyMode = mode;
+    }
+
+    this.db.upsertUserVoicePreferences(userId, sanitized);
+    const updated = this.getEffectiveSettings(userId);
+
+    this.logger.info(
+      { userId, voiceSettings: updated },
+      '[VOICE] Updated user voice & language settings'
+    );
+
+    return updated;
+  }
+
+  public resetUserSettings(userId: string): EffectiveVoiceSettings {
+    this.db?.resetUserVoicePreferences(userId);
+    return this.getEffectiveSettings(userId);
+  }
+
+  /**
+   * Returns which TTS providers currently have valid credentials configured.
+   */
+  public getAvailableProviders(): Record<TTSProviderType, boolean> {
+    return {
+      google: true,
+      groq: Boolean(this.groqApiKey),
+      openai: Boolean(this.openaiApiKey),
+      elevenlabs: Boolean(this.elevenLabsApiKey),
+    };
+  }
+
+  /**
+   * Formats a mobile-friendly summary of current voice & language settings for Telegram/WhatsApp.
+   */
+  public formatSettingsSummary(userId: string): string {
+    const s = this.getEffectiveSettings(userId);
+    const providers = this.getAvailableProviders();
+    const providerList = (Object.entries(providers) as Array<[TTSProviderType, boolean]>)
+      .map(([name, ready]) => `${name} (${ready ? 'listo' : 'falta API key'})`)
+      .join(', ');
+
+    return [
+      '🎙️ *Configuración de Voz e Idioma*',
+      '',
+      `• *Idioma*: \`${s.language}\` (${SUPPORTED_VOICE_LANGUAGES[s.language] ?? 'Personalizado'})`,
+      `• *Proveedor de voz (TTS)*: \`${s.ttsProvider}\``,
+      `• *Modelo TTS*: \`${s.ttsModel}\``,
+      `• *Voz*: \`${s.ttsVoice}\``,
+      `• *Modelo para escuchar (STT)*: \`${s.sttModel}\``,
+      `• *Modo de respuesta*: \`${s.voiceReplyMode}\``,
+      '',
+      `• *Proveedores disponibles*: ${providerList}`,
+      '',
+      '*Comandos rápidos:*',
+      '• `/voice lang es-AR` (o `es`, `es-MX`, `es-ES`, `en-US`, `pt-BR`, `auto`)',
+      '• `/voice provider google` (o `groq`, `openai`, `elevenlabs`)',
+      '• `/voice voice troy` (o `diana`, `hannah`, `nova`, etc.)',
+      '• `/voice model <nombre_modelo>`',
+      '• `/voice stt whisper-large-v3-turbo` (o `whisper-large-v3`)',
+      '• `/voice mode on_voice` (o `always`, `never`)',
+      '• `/voice reset` (restaurar valores de `.env`)',
+      '',
+      '_También podés pedírmelo hablando o escribiendo normal, ej: "cambiá el idioma a inglés" o "respondeme siempre con audio"._',
+    ].join('\n');
+  }
+
+  /**
+   * Handles the `/voice` slash command across both Telegram and WhatsApp.
+   */
+  public handleVoiceCommand(userId: string, rawArgs: string): string {
+    const trimmed = rawArgs.trim();
+    if (!trimmed) {
+      return this.formatSettingsSummary(userId);
+    }
+
+    const [subcommandRaw, ...rest] = trimmed.split(/\s+/);
+    const subcommand = (subcommandRaw ?? '').toLowerCase();
+    const value = rest.join(' ').trim();
+
+    try {
+      if (subcommand === 'reset') {
+        const defaults = this.resetUserSettings(userId);
+        return `🔄 Preferencias de voz restauradas a los valores por defecto (\`${defaults.ttsProvider}\` / idioma \`${defaults.language}\` / modo \`${defaults.voiceReplyMode}\`).`;
+      }
+
+      if (!value) {
+        return `⚠️ Falta el valor para \`/voice ${subcommand}\`.\n\n${this.formatSettingsSummary(userId)}`;
+      }
+
+      switch (subcommand) {
+        case 'lang':
+        case 'idioma':
+        case 'language': {
+          const updated = this.updateUserSettings(userId, { language: value });
+          return `🌐 Idioma actualizado a *${updated.language}* (${SUPPORTED_VOICE_LANGUAGES[updated.language] ?? 'Personalizado'}).`;
+        }
+        case 'provider':
+        case 'proveedor':
+        case 'tts': {
+          const updated = this.updateUserSettings(userId, {
+            ttsProvider: value.toLowerCase() as TTSProviderType,
+          });
+          return `🔊 Proveedor de voz cambiado a *${updated.ttsProvider}* (modelo: \`${updated.ttsModel}\`, voz: \`${updated.ttsVoice}\`).`;
+        }
+        case 'model':
+        case 'modelo': {
+          const updated = this.updateUserSettings(userId, { ttsModel: value });
+          return `🧠 Modelo de voz (TTS) actualizado a \`${updated.ttsModel}\` (proveedor: *${updated.ttsProvider}*).`;
+        }
+        case 'voice':
+        case 'voz': {
+          const updated = this.updateUserSettings(userId, { ttsVoice: value });
+          return `🗣️ Voz actualizada a \`${updated.ttsVoice}\` (proveedor: *${updated.ttsProvider}*).`;
+        }
+        case 'stt':
+        case 'whisper': {
+          const updated = this.updateUserSettings(userId, { sttModel: value });
+          return `👂 Modelo para escuchar audios (STT) actualizado a \`${updated.sttModel}\`.`;
+        }
+        case 'mode':
+        case 'modo': {
+          const updated = this.updateUserSettings(userId, {
+            voiceReplyMode: value.toLowerCase() as VoiceReplyMode,
+          });
+          return `⚙️ Modo de respuesta por voz actualizado a *${updated.voiceReplyMode}*.`;
+        }
+        default:
+          return `⚠️ Subcomando desconocido: \`${subcommand}\`.\n\n${this.formatSettingsSummary(userId)}`;
+      }
+    } catch (err) {
+      return `⚠️ ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   /**
    * Decides whether a given turn should include an audio voice reply.
    */
   public shouldReplyWithAudio(params: {
+    userId?: string;
     incomingWasAudio: boolean;
     userText: string;
   }): boolean {
-    if (this.voiceReplyMode === 'never') return false;
-    if (this.voiceReplyMode === 'always') return true;
-    // Mode 'on_voice': reply with audio when the user sent a voice note OR explicitly requested audio
+    const settings = this.getEffectiveSettings(params.userId);
+    if (settings.voiceReplyMode === 'never') return false;
+    if (settings.voiceReplyMode === 'always') return true;
     return params.incomingWasAudio || VOICE_REQUEST_REGEX.test(params.userText);
   }
 
   /**
    * Transcribes an incoming audio buffer (OGG/Opus, MP3, M4A, WAV) to text.
-   * Primary: Groq Whisper API (`whisper-large-v3-turbo` + auto-discovery fallback).
+   * Primary: Groq Whisper API (user's selected STT model + auto-discovery fallback).
    * Fallback: Gemini multimodal audio transcription if GEMINI_API_KEY is available.
    */
   public async transcribeAudio(params: {
     buffer: Buffer;
     mimeType: string;
     fileName?: string;
+    userId?: string;
   }): Promise<string> {
+    const settings = this.getEffectiveSettings(params.userId);
     const cleanMime = params.mimeType.split(';')[0]?.trim() || 'audio/ogg';
     const fileName = this.normalizeAudioFileName(params.fileName, cleanMime);
 
     this.logger.info(
       {
+        userId: params.userId ?? null,
         bytes: params.buffer.length,
         mimeType: cleanMime,
         originalFileName: params.fileName ?? null,
         fileName,
+        sttModel: settings.sttModel,
+        language: settings.language,
       },
       '[VOICE-STT] Transcribing incoming audio message...'
     );
@@ -97,7 +422,9 @@ export class VoiceService {
 
     // 1. Try Groq Whisper API (fast, accurate, supports Spanish & multilingual)
     if (this.groqApiKey) {
-      const candidateModels = await this.getGroqWhisperCandidateModels();
+      const candidateModels = await this.getGroqWhisperCandidateModels(
+        settings.sttModel
+      );
       for (const model of candidateModels) {
         try {
           const transcript = await this.transcribeWithGroq({
@@ -105,12 +432,14 @@ export class VoiceService {
             mimeType: cleanMime,
             fileName,
             model,
+            language: settings.language,
           });
           if (transcript) {
             this.logger.info(
               {
                 provider: 'groq',
                 model,
+                language: settings.language,
                 transcriptPreview: transcript.slice(0, 120),
               },
               '[VOICE-STT] Audio transcribed successfully'
@@ -162,9 +491,14 @@ export class VoiceService {
   }
 
   /**
-   * Synthesizes a reply text into an audio Buffer ready for Telegram / WhatsApp.
+   * Synthesizes a reply text into an audio Buffer ready for Telegram / WhatsApp,
+   * honoring the user's chosen TTS provider, voice model, voice name, and language.
    */
-  public async synthesizeSpeech(text: string): Promise<SynthesizedAudio> {
+  public async synthesizeSpeech(
+    text: string,
+    userId?: string
+  ): Promise<SynthesizedAudio> {
+    const settings = this.getEffectiveSettings(userId);
     const speakableText = this.prepareTextForSpeech(text);
     if (!speakableText) {
       throw new Error('No hay texto utilizable para generar audio.');
@@ -172,16 +506,23 @@ export class VoiceService {
 
     this.logger.info(
       {
-        provider: this.ttsProvider,
-        language: this.language,
+        userId: userId ?? null,
+        provider: settings.ttsProvider,
+        model: settings.ttsModel,
+        voice: settings.ttsVoice,
+        language: settings.language,
         chars: speakableText.length,
       },
       '[VOICE-TTS] Synthesizing voice reply...'
     );
 
-    if (this.ttsProvider === 'groq' && this.groqApiKey) {
+    if (settings.ttsProvider === 'groq' && this.groqApiKey) {
       try {
-        return await this.synthesizeWithGroq(speakableText);
+        return await this.synthesizeWithGroq(
+          speakableText,
+          settings.ttsModel,
+          settings.ttsVoice
+        );
       } catch (err) {
         this.logger.warn(
           { err: err instanceof Error ? err.message : String(err) },
@@ -190,12 +531,126 @@ export class VoiceService {
       }
     }
 
-    return await this.synthesizeWithGoogleTTS(speakableText);
+    if (settings.ttsProvider === 'openai' && this.openaiApiKey) {
+      try {
+        return await this.synthesizeWithOpenAI(
+          speakableText,
+          settings.ttsModel,
+          settings.ttsVoice
+        );
+      } catch (err) {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          '[VOICE-TTS] OpenAI TTS failed — falling back to Google TTS'
+        );
+      }
+    }
+
+    if (settings.ttsProvider === 'elevenlabs' && this.elevenLabsApiKey) {
+      try {
+        return await this.synthesizeWithElevenLabs(
+          speakableText,
+          settings.ttsModel,
+          settings.ttsVoice
+        );
+      } catch (err) {
+        this.logger.warn(
+          { err: err instanceof Error ? err.message : String(err) },
+          '[VOICE-TTS] ElevenLabs TTS failed — falling back to Google TTS'
+        );
+      }
+    }
+
+    return await this.synthesizeWithGoogleTTS(speakableText, settings.language);
   }
 
-  private async getGroqWhisperCandidateModels(): Promise<string[]> {
+  private getDefaultModelForProvider(provider: TTSProviderType): string {
+    switch (provider) {
+      case 'groq':
+        return this.defaultGroqTtsModel;
+      case 'openai':
+        return this.defaultOpenaiTtsModel;
+      case 'elevenlabs':
+        return this.defaultElevenLabsModelId;
+      case 'google':
+      default:
+        return 'google-translate-tts';
+    }
+  }
+
+  private getDefaultVoiceForProvider(provider: TTSProviderType): string {
+    switch (provider) {
+      case 'groq':
+        return this.defaultGroqTtsVoice;
+      case 'openai':
+        return this.defaultOpenaiTtsVoice;
+      case 'elevenlabs':
+        return this.defaultElevenLabsVoiceId;
+      case 'google':
+      default:
+        return 'default';
+    }
+  }
+
+  private normalizeLanguageCode(raw: string): string {
+    const trimmed = raw.trim();
+    const lower = trimmed.toLowerCase();
+
+    const aliases: Record<string, string> = {
+      auto: 'auto',
+      automatico: 'auto',
+      automático: 'auto',
+      español: 'es',
+      espanol: 'es',
+      spanish: 'es',
+      argentina: 'es-AR',
+      'español argentina': 'es-AR',
+      mexico: 'es-MX',
+      méxico: 'es-MX',
+      españa: 'es-ES',
+      spain: 'es-ES',
+      ingles: 'en-US',
+      inglés: 'en-US',
+      english: 'en-US',
+      portugues: 'pt-BR',
+      portugués: 'pt-BR',
+      portuguese: 'pt-BR',
+      brasil: 'pt-BR',
+      frances: 'fr',
+      francés: 'fr',
+      french: 'fr',
+      italiano: 'it',
+      italian: 'it',
+      aleman: 'de',
+      alemán: 'de',
+      german: 'de',
+      japones: 'ja',
+      japonés: 'ja',
+      japanese: 'ja',
+    };
+
+    if (aliases[lower]) {
+      return aliases[lower];
+    }
+
+    // Format BCP-47 tags cleanly like es-AR, en-US, pt-BR
+    if (/^[a-z]{2}-[a-z]{2}$/i.test(trimmed)) {
+      const [lang, region] = trimmed.split('-');
+      return `${lang!.toLowerCase()}-${region!.toUpperCase()}`;
+    }
+
+    if (/^[a-z]{2}$/i.test(trimmed)) {
+      return trimmed.toLowerCase();
+    }
+
+    return trimmed;
+  }
+
+  private async getGroqWhisperCandidateModels(
+    preferredModel: string
+  ): Promise<string[]> {
     const candidates = new Set<string>([
-      this.groqSttModel,
+      preferredModel,
       'whisper-large-v3-turbo',
       'whisper-large-v3',
     ]);
@@ -221,10 +676,9 @@ export class VoiceService {
     }
 
     if (this.cachedGroqWhisperModels.length > 0) {
-      // Prioritize configured model if active, followed by discovered whisper models
       const ordered: string[] = [];
-      if (this.cachedGroqWhisperModels.includes(this.groqSttModel)) {
-        ordered.push(this.groqSttModel);
+      if (this.cachedGroqWhisperModels.includes(preferredModel)) {
+        ordered.push(preferredModel);
       }
       for (const m of this.cachedGroqWhisperModels) {
         if (!ordered.includes(m)) ordered.push(m);
@@ -240,6 +694,7 @@ export class VoiceService {
     mimeType: string;
     fileName: string;
     model: string;
+    language: string;
   }): Promise<string> {
     const formData = new FormData();
     const audioBlob = new Blob([new Uint8Array(params.buffer)], {
@@ -249,8 +704,10 @@ export class VoiceService {
     formData.append('file', audioBlob, params.fileName);
     formData.append('model', params.model);
     formData.append('response_format', 'json');
-    if (this.language) {
-      formData.append('language', this.language.slice(0, 2).toLowerCase());
+
+    // Only pin ISO-639-1 language code when not set to 'auto'
+    if (params.language && params.language.toLowerCase() !== 'auto') {
+      formData.append('language', params.language.slice(0, 2).toLowerCase());
     }
 
     const response = await fetch(`${this.groqBaseUrl}/audio/transcriptions`, {
@@ -298,7 +755,11 @@ export class VoiceService {
     return (response.text ?? '').trim();
   }
 
-  private async synthesizeWithGroq(text: string): Promise<SynthesizedAudio> {
+  private async synthesizeWithGroq(
+    text: string,
+    model: string,
+    voice: string
+  ): Promise<SynthesizedAudio> {
     const response = await fetch(`${this.groqBaseUrl}/audio/speech`, {
       method: 'POST',
       headers: {
@@ -306,8 +767,8 @@ export class VoiceService {
         Authorization: `Bearer ${this.groqApiKey}`,
       },
       body: JSON.stringify({
-        model: this.groqTtsModel,
-        voice: this.groqTtsVoice,
+        model,
+        voice,
         input: text.slice(0, 1000),
         response_format: 'wav',
       }),
@@ -326,17 +787,86 @@ export class VoiceService {
     };
   }
 
+  private async synthesizeWithOpenAI(
+    text: string,
+    model: string,
+    voice: string
+  ): Promise<SynthesizedAudio> {
+    const response = await fetch('https://api.openai.com/v1/audio/speech', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.openaiApiKey}`,
+      },
+      body: JSON.stringify({
+        model,
+        voice,
+        input: text.slice(0, 4000),
+        response_format: 'mp3',
+      }),
+    });
+
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(`OpenAI TTS HTTP ${response.status}: ${body}`);
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+    return {
+      buffer: Buffer.from(arrayBuffer),
+      mimeType: 'audio/mpeg',
+      fileName: 'thoth-reply.mp3',
+    };
+  }
+
+  private async synthesizeWithElevenLabs(
+    text: string,
+    modelId: string,
+    voiceId: string
+  ): Promise<SynthesizedAudio> {
+    const response = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'xi-api-key': this.elevenLabsApiKey,
+          Accept: 'audio/mpeg',
+        },
+        body: JSON.stringify({
+          text: text.slice(0, 2500),
+          model_id: modelId,
+        }),
+      }
+    );
+
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(`ElevenLabs TTS HTTP ${response.status}: ${body}`);
+    }
+
+    const arrayBuffer = await response.arrayBuffer();
+    return {
+      buffer: Buffer.from(arrayBuffer),
+      mimeType: 'audio/mpeg',
+      fileName: 'thoth-reply.mp3',
+    };
+  }
+
   /**
-   * Generates a natural Spanish (or configured language) MP3 audio Buffer
-   * using Google Translate TTS endpoints with clean sentence chunking (zero extra dependencies).
+   * Generates a natural MP3 audio Buffer using Google Translate TTS endpoints,
+   * preserving regional accents (e.g. `es-AR`, `es-ES`, `es-MX`, `en-GB`, `pt-BR`).
    */
-  private async synthesizeWithGoogleTTS(text: string): Promise<SynthesizedAudio> {
-    // Keep voice replies concise (~1200 chars max ≈ ~75 seconds of audio)
+  private async synthesizeWithGoogleTTS(
+    text: string,
+    language: string
+  ): Promise<SynthesizedAudio> {
     const truncated =
       text.length > 1200 ? `${text.slice(0, 1180).trim()}...` : text;
     const chunks = this.splitTextForTTS(truncated, 180);
     const buffers: Buffer[] = [];
-    const langCode = this.language.slice(0, 2).toLowerCase() || 'es';
+    const langCode =
+      !language || language.toLowerCase() === 'auto' ? 'es' : language;
 
     for (const chunk of chunks) {
       const url = new URL('https://translate.google.com/translate_tts');
@@ -405,7 +935,7 @@ export class VoiceService {
       );
 
       if (splitAt > 40) {
-        splitAt += 1; // keep punctuation
+        splitAt += 1;
       } else {
         splitAt = slice.lastIndexOf(' ');
       }

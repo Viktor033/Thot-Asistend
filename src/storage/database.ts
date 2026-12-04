@@ -10,6 +10,9 @@ import type {
   ScheduleStatus,
   ToolCall,
   ToolResponsePart,
+  TTSProviderType,
+  UserVoicePreferences,
+  VoiceReplyMode,
 } from '../core/types.js';
 
 interface RawSessionMessageRow {
@@ -47,6 +50,17 @@ interface RawScheduledJobRow {
   status: ScheduleStatus;
   last_run_at: string | null;
   created_at: string;
+}
+
+interface RawUserVoicePreferencesRow {
+  user_id: string;
+  language: string | null;
+  tts_provider: TTSProviderType | null;
+  tts_model: string | null;
+  tts_voice: string | null;
+  stt_model: string | null;
+  voice_reply_mode: VoiceReplyMode | null;
+  updated_at: string;
 }
 
 export class ThothDatabase {
@@ -116,6 +130,17 @@ export class ThothDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_scheduled_jobs_status
         ON scheduled_jobs(status, user_id);
+
+      CREATE TABLE IF NOT EXISTS user_voice_settings (
+        user_id TEXT PRIMARY KEY,
+        language TEXT,
+        tts_provider TEXT,
+        tts_model TEXT,
+        tts_voice TEXT,
+        stt_model TEXT,
+        voice_reply_mode TEXT,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
     `);
   }
 
@@ -395,6 +420,98 @@ export class ThothDatabase {
       lastRunAt: row.last_run_at,
       createdAt: row.created_at,
     };
+  }
+
+  // ==========================================================================
+  // USER VOICE & LANGUAGE PREFERENCES
+  // ==========================================================================
+
+  public getUserVoicePreferences(userId: string): UserVoicePreferences | null {
+    const row = this.db
+      .prepare(`SELECT * FROM user_voice_settings WHERE user_id = ?`)
+      .get(userId) as unknown as RawUserVoicePreferencesRow | undefined;
+
+    if (!row) return null;
+
+    return {
+      userId: row.user_id,
+      language: row.language,
+      ttsProvider: row.tts_provider,
+      ttsModel: row.tts_model,
+      ttsVoice: row.tts_voice,
+      sttModel: row.stt_model,
+      voiceReplyMode: row.voice_reply_mode,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  public upsertUserVoicePreferences(
+    userId: string,
+    patch: {
+      language?: string | null;
+      ttsProvider?: TTSProviderType | null;
+      ttsModel?: string | null;
+      ttsVoice?: string | null;
+      sttModel?: string | null;
+      voiceReplyMode?: VoiceReplyMode | null;
+    }
+  ): UserVoicePreferences {
+    const existing = this.getUserVoicePreferences(userId);
+
+    const next = {
+      language:
+        patch.language !== undefined ? patch.language : (existing?.language ?? null),
+      ttsProvider:
+        patch.ttsProvider !== undefined
+          ? patch.ttsProvider
+          : (existing?.ttsProvider ?? null),
+      ttsModel:
+        patch.ttsModel !== undefined ? patch.ttsModel : (existing?.ttsModel ?? null),
+      ttsVoice:
+        patch.ttsVoice !== undefined ? patch.ttsVoice : (existing?.ttsVoice ?? null),
+      sttModel:
+        patch.sttModel !== undefined ? patch.sttModel : (existing?.sttModel ?? null),
+      voiceReplyMode:
+        patch.voiceReplyMode !== undefined
+          ? patch.voiceReplyMode
+          : (existing?.voiceReplyMode ?? null),
+    };
+
+    this.db
+      .prepare(
+        `
+      INSERT INTO user_voice_settings (
+        user_id, language, tts_provider, tts_model, tts_voice, stt_model, voice_reply_mode, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(user_id) DO UPDATE SET
+        language = excluded.language,
+        tts_provider = excluded.tts_provider,
+        tts_model = excluded.tts_model,
+        tts_voice = excluded.tts_voice,
+        stt_model = excluded.stt_model,
+        voice_reply_mode = excluded.voice_reply_mode,
+        updated_at = datetime('now')
+    `
+      )
+      .run(
+        userId,
+        next.language,
+        next.ttsProvider,
+        next.ttsModel,
+        next.ttsVoice,
+        next.sttModel,
+        next.voiceReplyMode
+      );
+
+    return this.getUserVoicePreferences(userId)!;
+  }
+
+  public resetUserVoicePreferences(userId: string): boolean {
+    const info = this.db
+      .prepare(`DELETE FROM user_voice_settings WHERE user_id = ?`)
+      .run(userId);
+    return Number(info.changes) > 0;
   }
 
   public close(): void {

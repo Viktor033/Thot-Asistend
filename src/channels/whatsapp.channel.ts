@@ -13,6 +13,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino, { type Logger } from 'pino';
 import qrcode from 'qrcode-terminal';
+import { AgentOrchestrator } from '../core/orchestrator.js';
 import type {
   IncomingMessage,
   OutgoingMessage,
@@ -146,12 +147,16 @@ export class WhatsAppChannel implements ChannelAdapter {
     }
   }
 
-  private async sendVoiceReply(chatId: string, text: string): Promise<void> {
+  private async sendVoiceReply(
+    chatId: string,
+    text: string,
+    scopedUserId: string
+  ): Promise<void> {
     if (!this.socket || !this.voiceService) return;
 
     try {
       await this.socket.sendPresenceUpdate('recording', chatId).catch(() => {});
-      const audio = await this.voiceService.synthesizeSpeech(text);
+      const audio = await this.voiceService.synthesizeSpeech(text, scopedUserId);
 
       // Pre-register byte size so self-chat echoes arriving mid-flight never trigger a loop
       this.recentOutboundAudioBytes.set(audio.buffer.length, Date.now());
@@ -580,9 +585,15 @@ export class WhatsAppChannel implements ChannelAdapter {
             }
           )) as Buffer;
 
+          const scopedUserId = AgentOrchestrator.buildScopedUserId(
+            'whatsapp',
+            remoteJid
+          );
+
           text = await this.voiceService.transcribeAudio({
             buffer: audioBuffer,
             mimeType: audioInfo.audioMessage.mimetype || 'audio/ogg',
+            userId: scopedUserId,
           });
 
           if (!text) {
@@ -651,7 +662,7 @@ export class WhatsAppChannel implements ChannelAdapter {
       '✅ [WA-1:1] Message passed all filters — forwarding to Thoth Agent!'
     );
 
-    // 7. Built-in utility commands (/id, /clear)
+    // 7. Built-in utility commands (/id, /clear, /voice)
     if (text === '/id') {
       await this.sendMessage({
         channel: 'whatsapp',
@@ -669,6 +680,29 @@ export class WhatsAppChannel implements ChannelAdapter {
         channel: 'whatsapp',
         chatId: remoteJid,
         text: `🧹 Cleared ${deletedCount} conversation messages from this WhatsApp session. Your persistent memories and scheduled reminders remain intact.`,
+      });
+      return;
+    }
+
+    if (text === '/voice' || text.startsWith('/voice ')) {
+      if (!this.voiceService) {
+        await this.sendMessage({
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: '⚠️ El servicio de voz no está habilitado.',
+        });
+        return;
+      }
+      const scopedUserId = AgentOrchestrator.buildScopedUserId(
+        'whatsapp',
+        remoteJid
+      );
+      const rawArgs = text.slice('/voice'.length).trim();
+      const reply = this.voiceService.handleVoiceCommand(scopedUserId, rawArgs);
+      await this.sendMessage({
+        channel: 'whatsapp',
+        chatId: remoteJid,
+        text: reply,
       });
       return;
     }
@@ -732,14 +766,20 @@ export class WhatsAppChannel implements ChannelAdapter {
           text: displayText,
         });
 
+        const scopedUserId = AgentOrchestrator.buildScopedUserId(
+          'whatsapp',
+          remoteJid
+        );
+
         if (
           this.voiceService?.shouldReplyWithAudio({
+            userId: scopedUserId,
             incomingWasAudio,
             userText: text,
           })
         ) {
           clearInterval(presenceInterval);
-          await this.sendVoiceReply(remoteJid, replyText);
+          await this.sendVoiceReply(remoteJid, replyText, scopedUserId);
         }
       }
     } catch (err) {

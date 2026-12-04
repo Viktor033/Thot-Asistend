@@ -141,3 +141,20 @@ export interface ScheduledJobRecord {
   lastRunAt: string | null;
   createdAt: string;
 }
+
+/**
+ * Per-user voice, language, and TTS/STT model preferences stored in SQLite.
+ */
+export type VoiceReplyMode = 'on_voice' | 'always' | 'never';
+export type TTSProviderType = 'google' | 'groq' | 'openai' | 'elevenlabs';
+
+export interface UserVoicePreferences {
+  userId: string;
+  language: string | null;
+  ttsProvider: TTSProviderType | null;
+  ttsModel: string | null;
+  ttsVoice: string | null;
+  sttModel: string | null;
+  voiceReplyMode: VoiceReplyMode | null;
+  updatedAt: string;
+}

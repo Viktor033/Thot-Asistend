@@ -22,6 +22,7 @@ import {
   SchedulerManager,
 } from './tools/scheduler.tool.js';
 import { ToolRegistry } from './tools/tool.registry.js';
+import { createVoiceTools } from './tools/voice.tool.js';
 
 const logger = pino({
   level: env.LOG_LEVEL,
@@ -87,7 +88,29 @@ async function bootstrap(): Promise<void> {
     await adapter.sendMessage(message);
   };
 
-  // 3. Initialize Scheduler Manager & Tools
+  // 3. Initialize Voice Service (STT + TTS with SQLite per-user preferences)
+  const voiceService = new VoiceService({
+    db,
+    groqApiKey: env.GROQ_API_KEY,
+    groqBaseUrl: env.GROQ_BASE_URL,
+    groqSttModel: env.GROQ_STT_MODEL,
+    geminiApiKey: env.GEMINI_API_KEY,
+    geminiModel: env.GEMINI_MODEL,
+    ttsProvider: env.TTS_PROVIDER,
+    groqTtsModel: env.GROQ_TTS_MODEL,
+    groqTtsVoice: env.GROQ_TTS_VOICE,
+    openaiApiKey: env.OPENAI_API_KEY,
+    openaiTtsModel: env.OPENAI_TTS_MODEL,
+    openaiTtsVoice: env.OPENAI_TTS_VOICE,
+    elevenLabsApiKey: env.ELEVENLABS_API_KEY,
+    elevenLabsVoiceId: env.ELEVENLABS_VOICE_ID,
+    elevenLabsModelId: env.ELEVENLABS_MODEL_ID,
+    voiceReplyMode: env.VOICE_REPLY_MODE,
+    language: env.VOICE_LANGUAGE,
+    logger,
+  });
+
+  // 4. Initialize Scheduler Manager & Tools
   const schedulerManager = new SchedulerManager(
     db,
     dispatchMessage,
@@ -98,6 +121,7 @@ async function bootstrap(): Promise<void> {
   const toolRegistry = new ToolRegistry(logger);
   toolRegistry.registerMany(createMemoryTools(db));
   toolRegistry.registerMany(createSchedulerTools(schedulerManager, db));
+  toolRegistry.registerMany(createVoiceTools(voiceService));
   toolRegistry.registerMany(
     createNotionTools({
       apiKey: env.NOTION_API_KEY,
@@ -109,7 +133,7 @@ async function bootstrap(): Promise<void> {
     })
   );
 
-  // 4. Initialize Selected LLM Provider ('groq' or 'gemini') & Prompt Builder
+  // 5. Initialize Selected LLM Provider ('groq' or 'gemini') & Prompt Builder
   const llmProvider: LLMProvider =
     activeProviderName === 'groq'
       ? new GroqProvider({
@@ -130,7 +154,7 @@ async function bootstrap(): Promise<void> {
 
   const promptBuilder = new PromptBuilder(env.SYSTEM_PROMPT_PATH);
 
-  // 5. Initialize Core Agent Orchestrator & Voice Service (STT + TTS)
+  // 6. Initialize Core Agent Orchestrator
   const orchestrator = new AgentOrchestrator({
     db,
     llm: llmProvider,
@@ -140,20 +164,6 @@ async function bootstrap(): Promise<void> {
     timezone: env.TIMEZONE,
     maxHistoryMessages: env.MAX_HISTORY_MESSAGES,
     maxToolIterations: env.MAX_TOOL_ITERATIONS,
-  });
-
-  const voiceService = new VoiceService({
-    groqApiKey: env.GROQ_API_KEY,
-    groqBaseUrl: env.GROQ_BASE_URL,
-    groqSttModel: env.GROQ_STT_MODEL,
-    geminiApiKey: env.GEMINI_API_KEY,
-    geminiModel: env.GEMINI_MODEL,
-    ttsProvider: env.TTS_PROVIDER,
-    groqTtsModel: env.GROQ_TTS_MODEL,
-    groqTtsVoice: env.GROQ_TTS_VOICE,
-    voiceReplyMode: env.VOICE_REPLY_MODE,
-    language: env.VOICE_LANGUAGE,
-    logger,
   });
 
   // 6. Initialize Enabled Messaging Channels

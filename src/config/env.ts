@@ -64,9 +64,22 @@ const envSchema = z
       .default('on_voice'),
     VOICE_LANGUAGE: z.string().min(2).default('es'),
     GROQ_STT_MODEL: z.string().min(1).default('whisper-large-v3-turbo'),
-    TTS_PROVIDER: z.enum(['google', 'groq']).optional().default('google'),
+    TTS_PROVIDER: z
+      .enum(['google', 'groq', 'openai', 'elevenlabs'])
+      .optional()
+      .default('google'),
     GROQ_TTS_MODEL: z.string().min(1).default('canopylabs/orpheus-v1-english'),
     GROQ_TTS_VOICE: z.string().min(1).default('troy'),
+
+    // Optional OpenAI TTS configuration (used if TTS_PROVIDER=openai)
+    OPENAI_API_KEY: z.string().optional().default(''),
+    OPENAI_TTS_MODEL: z.string().min(1).default('gpt-4o-mini-tts'),
+    OPENAI_TTS_VOICE: z.string().min(1).default('nova'),
+
+    // Optional ElevenLabs TTS configuration (used if TTS_PROVIDER=elevenlabs)
+    ELEVENLABS_API_KEY: z.string().optional().default(''),
+    ELEVENLABS_VOICE_ID: z.string().min(1).default('21m00Tcm4TlvDq8ikWAM'),
+    ELEVENLABS_MODEL_ID: z.string().min(1).default('eleven_multilingual_v2'),
 
     // Channel Feature Flags
     ENABLE_TELEGRAM: booleanFlag(true),
