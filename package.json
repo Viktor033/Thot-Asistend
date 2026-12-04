@@ -1,0 +1,45 @@
+{
+  "name": "thoth-agent",
+  "version": "1.0.0",
+  "description": "Thoth: 24/7 personal AI assistant and workflow orchestrator with Telegram, Gemini, Node.js native SQLite, Cron Scheduling, and Notion integration.",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsc",
+    "typecheck": "tsc --noEmit"
+  },
+  "keywords": [
+    "ai-agent",
+    "assistant",
+    "telegram",
+    "gemini",
+    "notion",
+    "sqlite",
+    "typescript"
+  ],
+  "author": "",
+  "license": "MIT",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@google/genai": "^1.0.0",
+    "@notionhq/client": "^2.2.15",
+    "@whiskeysockets/baileys": "^6.7.16",
+    "croner": "^9.0.0",
+    "dotenv": "^16.4.7",
+    "grammy": "^1.35.0",
+    "pino": "^9.6.0",
+    "pino-pretty": "^13.0.0",
+    "qrcode-terminal": "^0.12.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/qrcode-terminal": "^0.12.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2"
+  }
+}

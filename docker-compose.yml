@@ -1,0 +1,21 @@
+services:
+  thoth-agent:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: thoth-agent
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - DATABASE_PATH=/app/data/thoth.db
+      - SYSTEM_PROMPT_PATH=/app/prompts/system.md
+    volumes:
+      - ./data:/app/data
+      - ./prompts:/app/prompts:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

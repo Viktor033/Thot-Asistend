@@ -1,0 +1,375 @@
+import { Bot, InputFile, type Context } from 'grammy';
+import type { Logger } from 'pino';
+import type {
+  IncomingMessage,
+  OutgoingMessage,
+} from '../core/types.js';
+import type { VoiceService } from '../core/voice.service.js';
+import type {
+  ChannelAdapter,
+  IncomingMessageHandler,
+} from './channel.interface.js';
+
+export interface TelegramChannelOptions {
+  botToken: string;
+  allowedUserIds: string[];
+  logger: Logger;
+  voiceService?: VoiceService;
+  onClearSession?: (chatId: string) => number;
+}
+
+const TELEGRAM_MAX_MESSAGE_LENGTH = 4000;
+
+export class TelegramChannel implements ChannelAdapter {
+  public readonly channelType = 'telegram' as const;
+  private readonly botToken: string;
+  private readonly bot: Bot;
+  private readonly allowedUserIds: Set<string>;
+  private readonly logger: Logger;
+  private readonly voiceService?: VoiceService;
+  private readonly onClearSession?: (chatId: string) => number;
+  private messageHandler: IncomingMessageHandler | null = null;
+  private isRunning = false;
+
+  constructor(options: TelegramChannelOptions) {
+    this.botToken = options.botToken;
+    this.bot = new Bot(options.botToken);
+    this.allowedUserIds = new Set(options.allowedUserIds.map((id) => id.trim()));
+    this.logger = options.logger;
+    this.voiceService = options.voiceService;
+    this.onClearSession = options.onClearSession;
+
+    this.registerMiddlewaresAndHandlers();
+  }
+
+  public onMessage(handler: IncomingMessageHandler): void {
+    this.messageHandler = handler;
+  }
+
+  public async start(): Promise<void> {
+    if (this.isRunning) return;
+    this.isRunning = true;
+
+    this.bot.catch((err) => {
+      this.logger.error(
+        {
+          err: err.error instanceof Error ? err.error.message : String(err.error),
+          ctxUpdateId: err.ctx?.update?.update_id,
+        },
+        'Unhandled grammY error'
+      );
+    });
+
+    // Launch non-blocking long polling
+    void this.bot.start({
+      onStart: (botInfo) => {
+        this.logger.info(
+          {
+            botUsername: botInfo.username,
+            botId: botInfo.id,
+            allowedUsersCount: this.allowedUserIds.size,
+            voiceEnabled: Boolean(this.voiceService),
+          },
+          'Telegram channel connected and polling'
+        );
+      },
+    });
+  }
+
+  public async stop(): Promise<void> {
+    if (!this.isRunning) return;
+    this.isRunning = false;
+    await this.bot.stop();
+    this.logger.info('Telegram channel stopped');
+  }
+
+  public async sendMessage(message: OutgoingMessage): Promise<void> {
+    const chunks = this.chunkText(message.text, TELEGRAM_MAX_MESSAGE_LENGTH);
+
+    for (const chunk of chunks) {
+      try {
+        if (message.parseMode === 'Markdown') {
+          await this.bot.api.sendMessage(message.chatId, chunk, {
+            parse_mode: 'Markdown',
+          });
+        } else if (message.parseMode === 'HTML') {
+          await this.bot.api.sendMessage(message.chatId, chunk, {
+            parse_mode: 'HTML',
+          });
+        } else {
+          await this.bot.api.sendMessage(message.chatId, chunk);
+        }
+      } catch {
+        // Fallback to plain text if Telegram rejects strict Markdown entities
+        await this.bot.api.sendMessage(message.chatId, chunk);
+      }
+    }
+  }
+
+  private async sendVoiceReply(chatId: string, text: string): Promise<void> {
+    if (!this.voiceService) return;
+
+    try {
+      await this.bot.api.sendChatAction(chatId, 'record_voice').catch(() => {});
+      const audio = await this.voiceService.synthesizeSpeech(text);
+      await this.bot.api.sendAudio(
+        chatId,
+        new InputFile(audio.buffer, audio.fileName),
+        {
+          title: 'Respuesta de Thoth',
+          performer: 'Thoth AI',
+        }
+      );
+      this.logger.info(
+        { chatId, bytes: audio.buffer.length, mimeType: audio.mimeType },
+        '[TG-VOICE] Sent audio reply on Telegram'
+      );
+    } catch (err) {
+      this.logger.warn(
+        {
+          chatId,
+          err: err instanceof Error ? err.message : String(err),
+        },
+        '[TG-VOICE] Failed to generate/send audio reply (text reply already delivered)'
+      );
+    }
+  }
+
+  private registerMiddlewaresAndHandlers(): void {
+    // 1. Strict User Allowlist Guard
+    this.bot.use(async (ctx: Context, next) => {
+      const userId = ctx.from?.id ? String(ctx.from.id) : null;
+      if (!userId || !this.allowedUserIds.has(userId)) {
+        this.logger.warn(
+          {
+            unauthorizedUserId: userId,
+            username: ctx.from?.username,
+          },
+          'Blocked unauthorized Telegram user attempt'
+        );
+        return;
+      }
+      await next();
+    });
+
+    // 2. Built-in /start command
+    this.bot.command('start', async (ctx) => {
+      const name = ctx.from?.first_name || 'there';
+      await ctx.reply(
+        `👋 Hello ${name}! I am *Thoth*, your 24/7 personal AI assistant & workflow orchestrator.\n\n` +
+          `Here is what I can do:\n` +
+          `• 🧠 *Persistent Memory*: Tell me facts, preferences, or goals to remember.\n` +
+          `• ⏰ *Smart Reminders*: Ask me to schedule one-off or recurring cron reminders.\n` +
+          `• 🎙️ *Voice Messages*: Send me voice notes and I will listen and reply by voice & text.\n` +
+          `• 📋 *Notion Tasks*: Create, search, and update tasks in your Notion database.\n\n` +
+          `Commands:\n` +
+          `/clear — Reset current conversation history (keeps your saved memories & reminders)\n` +
+          `/id — Display your Telegram User ID & Chat ID`,
+        { parse_mode: 'Markdown' }
+      );
+    });
+
+    // 3. Built-in /id command
+    this.bot.command('id', async (ctx) => {
+      await ctx.reply(
+        `🪪 *User ID*: \`${ctx.from?.id}\`\n💬 *Chat ID*: \`${ctx.chat.id}\``,
+        { parse_mode: 'Markdown' }
+      );
+    });
+
+    // 4. Built-in /clear command
+    this.bot.command('clear', async (ctx) => {
+      const chatId = String(ctx.chat.id);
+      const deletedCount = this.onClearSession ? this.onClearSession(chatId) : 0;
+      await ctx.reply(
+        `🧹 Cleared ${deletedCount} conversation messages from this session. Your persistent memories and scheduled reminders remain intact.`
+      );
+    });
+
+    // 5. Text Message Handler
+    this.bot.on('message:text', async (ctx) => {
+      await this.processUserTurn({
+        ctx,
+        text: ctx.message.text,
+        incomingWasAudio: false,
+      });
+    });
+
+    // 6. Voice Note & Audio File Handler
+    this.bot.on(['message:voice', 'message:audio'], async (ctx) => {
+      if (!this.voiceService) {
+        await ctx.reply(
+          '⚠️ El servicio de voz no está habilitado en este momento.'
+        );
+        return;
+      }
+
+      const voice = ctx.message.voice;
+      const audio = ctx.message.audio;
+      const fileId = voice?.file_id ?? audio?.file_id;
+      const mimeType = voice?.mime_type ?? audio?.mime_type ?? 'audio/ogg';
+
+      if (!fileId) {
+        return;
+      }
+
+      const chatId = String(ctx.chat.id);
+      const typingInterval = setInterval(() => {
+        void ctx.replyWithChatAction('typing').catch(() => {});
+      }, 4000);
+
+      try {
+        await ctx.replyWithChatAction('typing');
+        const fileInfo = await ctx.api.getFile(fileId);
+        if (!fileInfo.file_path) {
+          throw new Error('Telegram no devolvió la ruta del archivo de audio.');
+        }
+
+        const downloadUrl = `https://api.telegram.org/file/bot${this.botToken}/${fileInfo.file_path}`;
+        const fileResponse = await fetch(downloadUrl);
+        if (!fileResponse.ok) {
+          throw new Error(
+            `Error descargando audio de Telegram (HTTP ${fileResponse.status})`
+          );
+        }
+
+        const audioBuffer = Buffer.from(await fileResponse.arrayBuffer());
+        const transcript = await this.voiceService.transcribeAudio({
+          buffer: audioBuffer,
+          mimeType,
+          fileName: fileInfo.file_path.split('/').pop(),
+        });
+
+        if (!transcript) {
+          await ctx.reply(
+            '🎙️ Recibí tu audio pero no pude detectar palabras claras. ¿Podés repetirlo?'
+          );
+          return;
+        }
+
+        clearInterval(typingInterval);
+
+        await this.processUserTurn({
+          ctx,
+          text: transcript,
+          incomingWasAudio: true,
+        });
+      } catch (err) {
+        clearInterval(typingInterval);
+        const errorMsg = err instanceof Error ? err.message : String(err);
+        this.logger.error(
+          { err: errorMsg, chatId },
+          '[TG-VOICE] Error processing Telegram voice/audio message'
+        );
+        await ctx.reply(`⚠️ Aviso: ${errorMsg}`);
+      }
+    });
+  }
+
+  private async processUserTurn(params: {
+    ctx: Context;
+    text: string;
+    incomingWasAudio: boolean;
+  }): Promise<void> {
+    const { ctx, text, incomingWasAudio } = params;
+
+    if (!this.messageHandler) {
+      await ctx.reply(
+        'Thoth orchestrator is still initializing. Please try again in a moment.'
+      );
+      return;
+    }
+
+    const from = ctx.from;
+    const chat = ctx.chat;
+    const msg = ctx.message;
+    if (!from || !chat || !msg) return;
+
+    const incoming: IncomingMessage = {
+      id: String(msg.message_id),
+      channel: 'telegram',
+      userId: String(from.id),
+      userName:
+        [from.first_name, from.last_name].filter(Boolean).join(' ') ||
+        from.username,
+      chatId: String(chat.id),
+      text,
+      timestamp: new Date(msg.date * 1000),
+      metadata: {
+        incomingWasAudio,
+      },
+    };
+
+    // Keep "typing..." indicator alive while the LLM & tools run
+    const typingInterval = setInterval(() => {
+      void ctx.replyWithChatAction('typing').catch(() => {});
+    }, 4000);
+
+    try {
+      await ctx.replyWithChatAction('typing');
+      const replyText = await this.messageHandler(incoming);
+
+      if (replyText) {
+        const displayText = incomingWasAudio
+          ? `🎙️ _"${text}"_\n\n${replyText}`
+          : replyText;
+
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId: incoming.chatId,
+          text: displayText,
+          parseMode: 'Markdown',
+          replyToMessageId: incoming.id,
+        });
+
+        if (
+          this.voiceService?.shouldReplyWithAudio({
+            incomingWasAudio,
+            userText: text,
+          })
+        ) {
+          await this.sendVoiceReply(incoming.chatId, replyText);
+        }
+      }
+    } catch (err) {
+      const errorMsg = err instanceof Error ? err.message : String(err);
+      this.logger.error(
+        { err: errorMsg, chatId: incoming.chatId },
+        'Error handling Telegram message'
+      );
+      await ctx
+        .reply(`⚠️ *Aviso:* ${errorMsg}`, { parse_mode: 'Markdown' })
+        .catch(async () => {
+          await ctx.reply(`⚠️ Aviso: ${errorMsg}`);
+        });
+    } finally {
+      clearInterval(typingInterval);
+    }
+  }
+
+  private chunkText(text: string, maxLength: number): string[] {
+    if (text.length <= maxLength) {
+      return [text];
+    }
+
+    const chunks: string[] = [];
+    let remaining = text;
+
+    while (remaining.length > 0) {
+      if (remaining.length <= maxLength) {
+        chunks.push(remaining);
+        break;
+      }
+
+      let splitIndex = remaining.lastIndexOf('\n', maxLength);
+      if (splitIndex <= 0) {
+        splitIndex = maxLength;
+      }
+
+      chunks.push(remaining.slice(0, splitIndex));
+      remaining = remaining.slice(splitIndex).trimStart();
+    }
+
+    return chunks;
+  }
+}

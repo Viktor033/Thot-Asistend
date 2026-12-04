@@ -1,0 +1,168 @@
+import dotenv from 'dotenv';
+import { z } from 'zod';
+
+dotenv.config({ override: true });
+
+const booleanFlag = (defaultValue: boolean) =>
+  z
+    .string()
+    .optional()
+    .transform((val) => {
+      if (val === undefined || val.trim() === '') return defaultValue;
+      return ['true', '1', 'yes', 'on'].includes(val.trim().toLowerCase());
+    });
+
+const commaSeparatedList = z
+  .string()
+  .optional()
+  .default('')
+  .transform((val) =>
+    val
+      .split(',')
+      .map((item) => item.trim())
+      .filter(Boolean)
+  );
+
+const envSchema = z
+  .object({
+    NODE_ENV: z.enum(['development', 'production', 'test']).default('development'),
+    LOG_LEVEL: z.enum(['fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
+    TIMEZONE: z.string().min(1).default('UTC'),
+
+    // Storage & Prompt Paths
+    DATABASE_PATH: z.string().min(1).default('./data/thoth.db'),
+    SYSTEM_PROMPT_PATH: z.string().min(1).default('./prompts/system.md'),
+    MAX_HISTORY_MESSAGES: z.coerce.number().int().min(2).max(200).default(25),
+    MAX_TOOL_ITERATIONS: z.coerce.number().int().min(1).max(25).default(8),
+
+    // LLM Provider Selection ('gemini' | 'groq' | 'auto')
+    LLM_PROVIDER: z
+      .enum(['gemini', 'groq', 'auto'])
+      .optional()
+      .default('auto'),
+
+    // Gemini LLM configuration
+    GEMINI_API_KEY: z.string().optional().default(''),
+    GEMINI_MODEL: z.string().min(1).default('gemini-3.8-flash'),
+    GEMINI_FALLBACK_MODEL: z.string().optional().default(''),
+    GEMINI_MAX_RETRIES: z.coerce.number().int().min(1).max(6).default(3),
+
+    // Groq LLM configuration (OpenAI-compatible endpoint: https://api.groq.com/openai/v1)
+    GROQ_API_KEY: z.string().optional().default(''),
+    GROQ_MODEL: z.string().min(1).default('openai/gpt-oss-120b'),
+    GROQ_FALLBACK_MODEL: z.string().optional().default('openai/gpt-oss-20b'),
+    GROQ_BASE_URL: z
+      .string()
+      .min(1)
+      .default('https://api.groq.com/openai/v1'),
+    GROQ_MAX_RETRIES: z.coerce.number().int().min(1).max(6).default(3),
+
+    // Voice & Audio (STT + TTS)
+    VOICE_REPLY_MODE: z
+      .enum(['on_voice', 'always', 'never'])
+      .optional()
+      .default('on_voice'),
+    VOICE_LANGUAGE: z.string().min(2).default('es'),
+    GROQ_STT_MODEL: z.string().min(1).default('whisper-large-v3-turbo'),
+    TTS_PROVIDER: z.enum(['google', 'groq']).optional().default('google'),
+    GROQ_TTS_MODEL: z.string().min(1).default('canopylabs/orpheus-v1-english'),
+    GROQ_TTS_VOICE: z.string().min(1).default('troy'),
+
+    // Channel Feature Flags
+    ENABLE_TELEGRAM: booleanFlag(true),
+    ENABLE_WHATSAPP: booleanFlag(false),
+
+    // Telegram Bot configuration (required only when ENABLE_TELEGRAM=true)
+    TELEGRAM_BOT_TOKEN: z.string().optional().default(''),
+    TELEGRAM_ALLOWED_USER_IDS: commaSeparatedList,
+
+    // WhatsApp configuration (used when ENABLE_WHATSAPP=true)
+    WHATSAPP_AUTH_DIR: z.string().min(1).default('./auth_whatsapp'),
+    WHATSAPP_ALLOWED_JIDS: commaSeparatedList,
+
+    // Optional Notion configuration
+    NOTION_API_KEY: z.string().optional().default(''),
+    NOTION_TASKS_DATABASE_ID: z.string().optional().default(''),
+    NOTION_TITLE_PROPERTY: z.string().default('Name'),
+    NOTION_STATUS_PROPERTY: z.string().default('Status'),
+    NOTION_DUE_DATE_PROPERTY: z.string().default('Due Date'),
+    NOTION_PRIORITY_PROPERTY: z.string().default('Priority'),
+  })
+  .superRefine((data, ctx) => {
+    const resolvedProvider =
+      data.LLM_PROVIDER === 'auto'
+        ? data.GROQ_API_KEY
+          ? 'groq'
+          : 'gemini'
+        : data.LLM_PROVIDER;
+
+    if (resolvedProvider === 'groq' && !data.GROQ_API_KEY) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['GROQ_API_KEY'],
+        message: 'GROQ_API_KEY is required when LLM_PROVIDER=groq.',
+      });
+    }
+
+    if (resolvedProvider === 'gemini' && !data.GEMINI_API_KEY) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['GEMINI_API_KEY'],
+        message: 'GEMINI_API_KEY is required when LLM_PROVIDER=gemini.',
+      });
+    }
+
+    if (!data.ENABLE_TELEGRAM && !data.ENABLE_WHATSAPP) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['ENABLE_TELEGRAM'],
+        message:
+          'At least one messaging channel must be enabled (ENABLE_TELEGRAM=true or ENABLE_WHATSAPP=true).',
+      });
+    }
+
+    if (data.ENABLE_TELEGRAM) {
+      if (!data.TELEGRAM_BOT_TOKEN) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['TELEGRAM_BOT_TOKEN'],
+          message: 'TELEGRAM_BOT_TOKEN is required when ENABLE_TELEGRAM=true.',
+        });
+      }
+      if (data.TELEGRAM_ALLOWED_USER_IDS.length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['TELEGRAM_ALLOWED_USER_IDS'],
+          message:
+            'TELEGRAM_ALLOWED_USER_IDS must contain at least one numeric user ID when ENABLE_TELEGRAM=true.',
+        });
+      }
+    }
+  });
+
+export type EnvConfig = z.infer<typeof envSchema>;
+
+function loadEnv(): EnvConfig {
+  const parsed = envSchema.safeParse(process.env);
+
+  if (!parsed.success) {
+    console.error('❌ Invalid environment configuration:');
+    for (const issue of parsed.error.issues) {
+      console.error(`  - ${issue.path.join('.')}: ${issue.message}`);
+    }
+    process.exit(1);
+  }
+
+  return parsed.data;
+}
+
+export const env: EnvConfig = loadEnv();
+
+export const resolveActiveLLMProvider = (): 'gemini' | 'groq' => {
+  if (env.LLM_PROVIDER === 'groq') return 'groq';
+  if (env.LLM_PROVIDER === 'gemini') return 'gemini';
+  return env.GROQ_API_KEY ? 'groq' : 'gemini';
+};
+
+export const isNotionConfigured = (): boolean =>
+  Boolean(env.NOTION_API_KEY && env.NOTION_TASKS_DATABASE_ID);

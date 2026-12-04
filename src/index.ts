@@ -1,0 +1,246 @@
+import pino from 'pino';
+import type { ChannelAdapter } from './channels/channel.interface.js';
+import { TelegramChannel } from './channels/telegram.channel.js';
+import { WhatsAppChannel } from './channels/whatsapp.channel.js';
+import {
+  env,
+  isNotionConfigured,
+  resolveActiveLLMProvider,
+} from './config/env.js';
+import { AgentOrchestrator } from './core/orchestrator.js';
+import { PromptBuilder } from './core/prompts.js';
+import type { ChannelType, OutgoingMessage } from './core/types.js';
+import { VoiceService } from './core/voice.service.js';
+import { GeminiProvider } from './llm/gemini.provider.js';
+import { GroqProvider } from './llm/groq.provider.js';
+import type { LLMProvider } from './llm/llm.interface.js';
+import { ThothDatabase } from './storage/database.js';
+import { createMemoryTools } from './tools/memory.tool.js';
+import { createNotionTools } from './tools/notion.tool.js';
+import {
+  createSchedulerTools,
+  SchedulerManager,
+} from './tools/scheduler.tool.js';
+import { ToolRegistry } from './tools/tool.registry.js';
+
+const logger = pino({
+  level: env.LOG_LEVEL,
+  ...(env.NODE_ENV === 'development'
+    ? {
+        transport: {
+          target: 'pino-pretty',
+          options: {
+            colorize: true,
+            translateTime: 'SYS:standard',
+            ignore: 'pid,hostname',
+          },
+        },
+      }
+    : {}),
+});
+
+async function bootstrap(): Promise<void> {
+  const activeProviderName = resolveActiveLLMProvider();
+  const activeModel =
+    activeProviderName === 'groq' ? env.GROQ_MODEL : env.GEMINI_MODEL;
+  const activeFallbackModel =
+    activeProviderName === 'groq'
+      ? env.GROQ_FALLBACK_MODEL || null
+      : env.GEMINI_FALLBACK_MODEL || null;
+  const activeMaxRetries =
+    activeProviderName === 'groq'
+      ? env.GROQ_MAX_RETRIES
+      : env.GEMINI_MAX_RETRIES;
+
+  logger.info(
+    {
+      nodeEnv: env.NODE_ENV,
+      llmProvider: activeProviderName,
+      model: activeModel,
+      fallbackModel: activeFallbackModel,
+      maxRetries: activeMaxRetries,
+      timezone: env.TIMEZONE,
+      databasePath: env.DATABASE_PATH,
+      enableTelegram: env.ENABLE_TELEGRAM,
+      enableWhatsApp: env.ENABLE_WHATSAPP,
+      voiceReplyMode: env.VOICE_REPLY_MODE,
+      voiceLanguage: env.VOICE_LANGUAGE,
+      ttsProvider: env.TTS_PROVIDER,
+      notionEnabled: isNotionConfigured(),
+    },
+    'Starting Thoth AI Agent...'
+  );
+
+  // 1. Initialize SQLite Storage (node:sqlite DatabaseSync)
+  const db = new ThothDatabase(env.DATABASE_PATH);
+
+  // 2. Channel Registry (Telegram + WhatsApp)
+  const channels = new Map<ChannelType, ChannelAdapter>();
+
+  const dispatchMessage = async (message: OutgoingMessage): Promise<void> => {
+    const adapter = channels.get(message.channel);
+    if (!adapter) {
+      throw new Error(
+        `No active channel adapter registered for channel "${message.channel}"`
+      );
+    }
+    await adapter.sendMessage(message);
+  };
+
+  // 3. Initialize Scheduler Manager & Tools
+  const schedulerManager = new SchedulerManager(
+    db,
+    dispatchMessage,
+    logger,
+    env.TIMEZONE
+  );
+
+  const toolRegistry = new ToolRegistry(logger);
+  toolRegistry.registerMany(createMemoryTools(db));
+  toolRegistry.registerMany(createSchedulerTools(schedulerManager, db));
+  toolRegistry.registerMany(
+    createNotionTools({
+      apiKey: env.NOTION_API_KEY,
+      databaseId: env.NOTION_TASKS_DATABASE_ID,
+      titleProperty: env.NOTION_TITLE_PROPERTY,
+      statusProperty: env.NOTION_STATUS_PROPERTY,
+      dueDateProperty: env.NOTION_DUE_DATE_PROPERTY,
+      priorityProperty: env.NOTION_PRIORITY_PROPERTY,
+    })
+  );
+
+  // 4. Initialize Selected LLM Provider ('groq' or 'gemini') & Prompt Builder
+  const llmProvider: LLMProvider =
+    activeProviderName === 'groq'
+      ? new GroqProvider({
+          apiKey: env.GROQ_API_KEY,
+          model: env.GROQ_MODEL,
+          fallbackModel: env.GROQ_FALLBACK_MODEL,
+          baseUrl: env.GROQ_BASE_URL,
+          maxRetries: env.GROQ_MAX_RETRIES,
+          logger,
+        })
+      : new GeminiProvider({
+          apiKey: env.GEMINI_API_KEY,
+          model: env.GEMINI_MODEL,
+          fallbackModel: env.GEMINI_FALLBACK_MODEL,
+          maxRetries: env.GEMINI_MAX_RETRIES,
+          logger,
+        });
+
+  const promptBuilder = new PromptBuilder(env.SYSTEM_PROMPT_PATH);
+
+  // 5. Initialize Core Agent Orchestrator & Voice Service (STT + TTS)
+  const orchestrator = new AgentOrchestrator({
+    db,
+    llm: llmProvider,
+    toolRegistry,
+    promptBuilder,
+    logger,
+    timezone: env.TIMEZONE,
+    maxHistoryMessages: env.MAX_HISTORY_MESSAGES,
+    maxToolIterations: env.MAX_TOOL_ITERATIONS,
+  });
+
+  const voiceService = new VoiceService({
+    groqApiKey: env.GROQ_API_KEY,
+    groqBaseUrl: env.GROQ_BASE_URL,
+    groqSttModel: env.GROQ_STT_MODEL,
+    geminiApiKey: env.GEMINI_API_KEY,
+    geminiModel: env.GEMINI_MODEL,
+    ttsProvider: env.TTS_PROVIDER,
+    groqTtsModel: env.GROQ_TTS_MODEL,
+    groqTtsVoice: env.GROQ_TTS_VOICE,
+    voiceReplyMode: env.VOICE_REPLY_MODE,
+    language: env.VOICE_LANGUAGE,
+    logger,
+  });
+
+  // 6. Initialize Enabled Messaging Channels
+  if (env.ENABLE_TELEGRAM) {
+    const telegramChannel = new TelegramChannel({
+      botToken: env.TELEGRAM_BOT_TOKEN,
+      allowedUserIds: env.TELEGRAM_ALLOWED_USER_IDS,
+      logger,
+      voiceService,
+      onClearSession: (chatId) => orchestrator.clearSession('telegram', chatId),
+    });
+
+    telegramChannel.onMessage(async (incoming) => {
+      return await orchestrator.handleIncomingMessage(incoming);
+    });
+
+    channels.set('telegram', telegramChannel);
+  }
+
+  if (env.ENABLE_WHATSAPP) {
+    const whatsappChannel = new WhatsAppChannel({
+      authDir: env.WHATSAPP_AUTH_DIR,
+      allowedJids: env.WHATSAPP_ALLOWED_JIDS,
+      logger,
+      voiceService,
+      onClearSession: (chatId) => orchestrator.clearSession('whatsapp', chatId),
+    });
+
+    whatsappChannel.onMessage(async (incoming) => {
+      return await orchestrator.handleIncomingMessage(incoming);
+    });
+
+    channels.set('whatsapp', whatsappChannel);
+  }
+
+  // 7. Start Channels & Recover Scheduled Jobs
+  for (const adapter of channels.values()) {
+    await adapter.start();
+  }
+
+  await schedulerManager.recoverJobs();
+
+  logger.info(
+    {
+      llmProvider: llmProvider.providerName,
+      model: activeModel,
+      registeredTools: toolRegistry.getAllTools().map((t) => t.name),
+      activeChannels: Array.from(channels.keys()),
+    },
+    'Thoth AI Agent is online and ready'
+  );
+
+  // 8. Graceful Shutdown Handling
+  let isShuttingDown = false;
+  const shutdown = async (signal: string): Promise<void> => {
+    if (isShuttingDown) return;
+    isShuttingDown = true;
+
+    logger.info({ signal }, 'Received shutdown signal, closing Thoth gracefully...');
+
+    try {
+      schedulerManager.stopAll();
+
+      for (const adapter of channels.values()) {
+        await adapter.stop();
+      }
+
+      db.close();
+      logger.info('Clean shutdown complete. Goodbye!');
+      process.exit(0);
+    } catch (err) {
+      logger.error(
+        { err: err instanceof Error ? err.message : String(err) },
+        'Error during graceful shutdown'
+      );
+      process.exit(1);
+    }
+  };
+
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+}
+
+bootstrap().catch((err) => {
+  logger.fatal(
+    { err: err instanceof Error ? err.stack ?? err.message : String(err) },
+    'Fatal error during Thoth bootstrap'
+  );
+  process.exit(1);
+});
