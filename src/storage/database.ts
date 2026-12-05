@@ -5,9 +5,11 @@ import type {
   ChannelType,
   ConversationMessage,
   MemoryRecord,
+  PatientRecord,
   ScheduledJobRecord,
   ScheduleKind,
   ScheduleStatus,
+  SentAppointmentReminderRecord,
   ToolCall,
   ToolResponsePart,
   TTSProviderType,
@@ -61,6 +63,26 @@ interface RawUserVoicePreferencesRow {
   stt_model: string | null;
   voice_reply_mode: VoiceReplyMode | null;
   updated_at: string;
+}
+
+interface RawPatientRow {
+  id: number;
+  name: string;
+  telegram_chat_id: string;
+  telegram_username: string | null;
+  phone: string | null;
+  active: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawSentAppointmentReminderRow {
+  event_id: string;
+  patient_id: number | null;
+  telegram_chat_id: string;
+  event_summary: string;
+  event_start_iso: string;
+  sent_at: string;
 }
 
 export class ThothDatabase {
@@ -140,6 +162,29 @@ export class ThothDatabase {
         stt_model TEXT,
         voice_reply_mode TEXT,
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS patients (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        telegram_chat_id TEXT NOT NULL UNIQUE,
+        telegram_username TEXT,
+        phone TEXT,
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_patients_active_name
+        ON patients(active, name);
+
+      CREATE TABLE IF NOT EXISTS sent_appointment_reminders (
+        event_id TEXT PRIMARY KEY,
+        patient_id INTEGER,
+        telegram_chat_id TEXT NOT NULL,
+        event_summary TEXT NOT NULL,
+        event_start_iso TEXT NOT NULL,
+        sent_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
   }
@@ -512,6 +557,161 @@ export class ThothDatabase {
       .prepare(`DELETE FROM user_voice_settings WHERE user_id = ?`)
       .run(userId);
     return Number(info.changes) > 0;
+  }
+
+  // ==========================================================================
+  // PATIENTS & AUTOMATED APPOINTMENT REMINDERS
+  // ==========================================================================
+
+  public upsertPatient(params: {
+    name: string;
+    telegramChatId: string;
+    telegramUsername?: string | null;
+    phone?: string | null;
+    active?: boolean;
+  }): PatientRecord {
+    const cleanName = params.name.trim();
+    const cleanChatId = params.telegramChatId.trim();
+    const activeVal = params.active === false ? 0 : 1;
+
+    this.db
+      .prepare(
+        `
+      INSERT INTO patients (name, telegram_chat_id, telegram_username, phone, active, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+      ON CONFLICT(telegram_chat_id) DO UPDATE SET
+        name = excluded.name,
+        telegram_username = COALESCE(excluded.telegram_username, patients.telegram_username),
+        phone = COALESCE(excluded.phone, patients.phone),
+        active = excluded.active,
+        updated_at = datetime('now')
+    `
+      )
+      .run(
+        cleanName,
+        cleanChatId,
+        params.telegramUsername?.trim() || null,
+        params.phone?.trim() || null,
+        activeVal
+      );
+
+    return this.getPatientByChatId(cleanChatId)!;
+  }
+
+  public getPatientByChatId(telegramChatId: string): PatientRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM patients WHERE telegram_chat_id = ?`)
+      .get(telegramChatId.trim()) as unknown as RawPatientRow | undefined;
+
+    return row ? this.mapPatientRow(row) : null;
+  }
+
+  public listPatients(params?: {
+    onlyActive?: boolean;
+    query?: string;
+  }): PatientRecord[] {
+    const conditions: string[] = [];
+    const bindings: SQLInputValue[] = [];
+
+    if (params?.onlyActive !== false) {
+      conditions.push('active = 1');
+    }
+
+    if (params?.query && params.query.trim()) {
+      const pattern = `%${params.query.trim()}%`;
+      conditions.push(
+        '(name LIKE ? OR telegram_chat_id LIKE ? OR COALESCE(telegram_username, \'\') LIKE ? OR COALESCE(phone, \'\') LIKE ?)'
+      );
+      bindings.push(pattern, pattern, pattern, pattern);
+    }
+
+    const whereClause =
+      conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM patients ${whereClause} ORDER BY name ASC`)
+      .all(...bindings) as unknown as RawPatientRow[];
+
+    return rows.map((r) => this.mapPatientRow(r));
+  }
+
+  public setPatientActive(telegramChatId: string, active: boolean): boolean {
+    const info = this.db
+      .prepare(
+        `UPDATE patients SET active = ?, updated_at = datetime('now') WHERE telegram_chat_id = ?`
+      )
+      .run(active ? 1 : 0, telegramChatId.trim());
+    return Number(info.changes) > 0;
+  }
+
+  public deletePatient(telegramChatId: string): boolean {
+    const info = this.db
+      .prepare(`DELETE FROM patients WHERE telegram_chat_id = ?`)
+      .run(telegramChatId.trim());
+    return Number(info.changes) > 0;
+  }
+
+  public hasSentAppointmentReminder(eventId: string): boolean {
+    const row = this.db
+      .prepare(`SELECT event_id FROM sent_appointment_reminders WHERE event_id = ?`)
+      .get(eventId) as unknown as { event_id: string } | undefined;
+    return Boolean(row);
+  }
+
+  public recordSentAppointmentReminder(params: {
+    eventId: string;
+    patientId?: number | null;
+    telegramChatId: string;
+    eventSummary: string;
+    eventStartIso: string;
+  }): void {
+    this.db
+      .prepare(
+        `
+      INSERT OR REPLACE INTO sent_appointment_reminders (
+        event_id, patient_id, telegram_chat_id, event_summary, event_start_iso, sent_at
+      )
+      VALUES (?, ?, ?, ?, ?, datetime('now'))
+    `
+      )
+      .run(
+        params.eventId,
+        params.patientId ?? null,
+        params.telegramChatId,
+        params.eventSummary,
+        params.eventStartIso
+      );
+  }
+
+  public listSentAppointmentReminders(
+    limit = 20
+  ): SentAppointmentReminderRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM sent_appointment_reminders ORDER BY sent_at DESC LIMIT ?`
+      )
+      .all(limit) as unknown as RawSentAppointmentReminderRow[];
+
+    return rows.map((r) => ({
+      eventId: r.event_id,
+      patientId: r.patient_id,
+      telegramChatId: r.telegram_chat_id,
+      eventSummary: r.event_summary,
+      eventStartIso: r.event_start_iso,
+      sentAt: r.sent_at,
+    }));
+  }
+
+  private mapPatientRow(row: RawPatientRow): PatientRecord {
+    return {
+      id: Number(row.id),
+      name: row.name,
+      telegramChatId: row.telegram_chat_id,
+      telegramUsername: row.telegram_username,
+      phone: row.phone,
+      active: row.active === 1,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
   }
 
   public close(): void {

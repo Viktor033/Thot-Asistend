@@ -158,3 +158,29 @@ export interface UserVoicePreferences {
   voiceReplyMode: VoiceReplyMode | null;
   updatedAt: string;
 }
+
+/**
+ * Registered patient for automated Telegram appointment reminders.
+ */
+export interface PatientRecord {
+  id: number;
+  name: string;
+  telegramChatId: string;
+  telegramUsername: string | null;
+  phone: string | null;
+  active: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Audit record of appointment reminders already dispatched to patients.
+ */
+export interface SentAppointmentReminderRecord {
+  eventId: string;
+  patientId: number | null;
+  telegramChatId: string;
+  eventSummary: string;
+  eventStartIso: string;
+  sentAt: string;
+}

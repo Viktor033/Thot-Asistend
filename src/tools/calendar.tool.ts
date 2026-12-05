@@ -54,7 +54,7 @@ interface DeleteEventArgs {
   eventId: string;
 }
 
-interface SimplifiedCalendarEvent {
+export interface SimplifiedCalendarEvent {
   id: string;
   summary: string;
   start: string | null;
@@ -77,7 +77,7 @@ function base64UrlEncode(input: string | Buffer): string {
     .replace(/=+$/g, '');
 }
 
-function simplifyEvent(raw: Record<string, any>): SimplifiedCalendarEvent {
+export function simplifyEvent(raw: Record<string, any>): SimplifiedCalendarEvent {
   return {
     id: String(raw.id ?? ''),
     summary: String(raw.summary ?? '(Sin título)'),
@@ -90,7 +90,7 @@ function simplifyEvent(raw: Record<string, any>): SimplifiedCalendarEvent {
   };
 }
 
-class GoogleCalendarClient {
+export class GoogleCalendarClient {
   private cachedAccessToken: string | null = null;
   private tokenExpiresAtMs = 0;
 

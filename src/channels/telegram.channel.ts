@@ -6,6 +6,7 @@ import type {
   OutgoingMessage,
 } from '../core/types.js';
 import type { VoiceService } from '../core/voice.service.js';
+import type { ThothDatabase } from '../storage/database.js';
 import type {
   ChannelAdapter,
   IncomingMessageHandler,
@@ -15,6 +16,7 @@ export interface TelegramChannelOptions {
   botToken: string;
   allowedUserIds: string[];
   logger: Logger;
+  db?: ThothDatabase;
   voiceService?: VoiceService;
   onClearSession?: (chatId: string) => number;
 }
@@ -26,7 +28,9 @@ export class TelegramChannel implements ChannelAdapter {
   private readonly botToken: string;
   private readonly bot: Bot;
   private readonly allowedUserIds: Set<string>;
+  private readonly primaryAdminChatId?: string;
   private readonly logger: Logger;
+  private readonly db?: ThothDatabase;
   private readonly voiceService?: VoiceService;
   private readonly onClearSession?: (chatId: string) => number;
   private messageHandler: IncomingMessageHandler | null = null;
@@ -35,8 +39,11 @@ export class TelegramChannel implements ChannelAdapter {
   constructor(options: TelegramChannelOptions) {
     this.botToken = options.botToken;
     this.bot = new Bot(options.botToken);
-    this.allowedUserIds = new Set(options.allowedUserIds.map((id) => id.trim()));
+    const cleanedAllowed = options.allowedUserIds.map((id) => id.trim()).filter(Boolean);
+    this.allowedUserIds = new Set(cleanedAllowed);
+    this.primaryAdminChatId = cleanedAllowed[0];
     this.logger = options.logger;
+    this.db = options.db;
     this.voiceService = options.voiceService;
     this.onClearSession = options.onClearSession;
 
@@ -171,20 +178,16 @@ export class TelegramChannel implements ChannelAdapter {
   }
 
   private registerMiddlewaresAndHandlers(): void {
-    // 1. Strict User Allowlist Guard
+    // 1. Admin Allowlist Guard + Safe Patient Self-Registration for Reminders
     this.bot.use(async (ctx: Context, next) => {
       const userId = ctx.from?.id ? String(ctx.from.id) : null;
-      if (!userId || !this.allowedUserIds.has(userId)) {
-        this.logger.warn(
-          {
-            unauthorizedUserId: userId,
-            username: ctx.from?.username,
-          },
-          'Blocked unauthorized Telegram user attempt'
-        );
+      if (userId && this.allowedUserIds.has(userId)) {
+        await next();
         return;
       }
-      await next();
+
+      // Non-admin users NEVER reach the AI agent; they can only register/update for appointment reminders
+      await this.handlePatientMessage(ctx);
     });
 
     // 2. Built-in /start command
@@ -435,6 +438,95 @@ export class TelegramChannel implements ChannelAdapter {
     } finally {
       clearInterval(typingInterval);
     }
+  }
+
+  /**
+   * Handles messages from non-admin Telegram users (patients) exclusively for
+   * opting in/out of automated appointment reminders — never invokes the LLM.
+   */
+  private async handlePatientMessage(ctx: Context): Promise<void> {
+    const chatId = ctx.chat?.id ? String(ctx.chat.id) : null;
+    const text =
+      ctx.message && 'text' in ctx.message && typeof ctx.message.text === 'string'
+        ? ctx.message.text.trim()
+        : '';
+
+    if (!chatId || !this.db) {
+      return;
+    }
+
+    const defaultName =
+      [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') ||
+      ctx.from?.username ||
+      `Paciente ${chatId}`;
+    const username = ctx.from?.username ?? null;
+
+    if (text === '/start' || text.startsWith('/start ')) {
+      const customName = text.slice('/start'.length).trim();
+      const patient = this.db.upsertPatient({
+        name: customName || defaultName,
+        telegramChatId: chatId,
+        telegramUsername: username,
+        active: true,
+      });
+
+      this.logger.info(
+        { patientId: patient.id, name: patient.name, chatId },
+        '🏥 Registered patient via Telegram /start for automated appointment reminders'
+      );
+
+      await ctx.reply(
+        `👋 ¡Hola *${patient.name}*!\n\nQuedaste registrado/a para recibir recordatorios automáticos de tus turnos por Telegram.\n\n• Para corregir tu nombre completo enviá: \`/nombre Tu Nombre Apellido\`\n• Para dejar de recibir recordatorios enviá: \`/baja\``,
+        { parse_mode: 'Markdown' }
+      );
+
+      if (this.primaryAdminChatId && this.primaryAdminChatId !== chatId) {
+        await this.bot.api
+          .sendMessage(
+            this.primaryAdminChatId,
+            `📋 Nuevo paciente registrado para recordatorios: *${patient.name}* (ID: \`${chatId}\`)`,
+            { parse_mode: 'Markdown' }
+          )
+          .catch(() => {});
+      }
+      return;
+    }
+
+    if (text.startsWith('/nombre ')) {
+      const updatedName = text.slice('/nombre '.length).trim();
+      if (!updatedName) {
+        await ctx.reply('Indicá tu nombre completo así: `/nombre Juan Pérez`', {
+          parse_mode: 'Markdown',
+        });
+        return;
+      }
+
+      const patient = this.db.upsertPatient({
+        name: updatedName,
+        telegramChatId: chatId,
+        telegramUsername: username,
+        active: true,
+      });
+
+      await ctx.reply(
+        `✅ Nombre actualizado a *${patient.name}* para tus recordatorios de turnos.`,
+        { parse_mode: 'Markdown' }
+      );
+      return;
+    }
+
+    if (text === '/baja') {
+      this.db.setPatientActive(chatId, false);
+      await ctx.reply(
+        '🔕 Se desactivaron los recordatorios automáticos. Si querés volver a activarlos más adelante, enviá /start.'
+      );
+      return;
+    }
+
+    await ctx.reply(
+      '👋 Este canal es solo para recordatorios automáticos de turnos.\nPara registrarte enviá /start o para actualizar tu nombre enviá `/nombre Tu Nombre Apellido`.',
+      { parse_mode: 'Markdown' }
+    );
   }
 
   private chunkText(text: string, maxLength: number): string[] {

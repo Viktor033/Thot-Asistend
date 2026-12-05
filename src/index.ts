@@ -9,6 +9,7 @@ import {
   resolveActiveLLMProvider,
 } from './config/env.js';
 import { AgentOrchestrator } from './core/orchestrator.js';
+import { PatientReminderService } from './core/patient-reminder.service.js';
 import { PromptBuilder } from './core/prompts.js';
 import type { ChannelType, OutgoingMessage } from './core/types.js';
 import { VoiceService } from './core/voice.service.js';
@@ -22,6 +23,7 @@ import {
 } from './tools/calendar.tool.js';
 import { createMemoryTools } from './tools/memory.tool.js';
 import { createNotionTools } from './tools/notion.tool.js';
+import { createPatientTools } from './tools/patient.tool.js';
 import {
   createSchedulerTools,
   SchedulerManager,
@@ -129,6 +131,8 @@ async function bootstrap(): Promise<void> {
   toolRegistry.registerMany(createSchedulerTools(schedulerManager, db));
   toolRegistry.registerMany(createVoiceTools(voiceService));
 
+  let patientReminderService: PatientReminderService | undefined;
+
   if (isGoogleCalendarConfigured()) {
     const calendarConfig = {
       calendarId: env.GOOGLE_CALENDAR_ID,
@@ -141,6 +145,19 @@ async function bootstrap(): Promise<void> {
     };
 
     toolRegistry.registerMany(createCalendarTools(calendarConfig));
+
+    if (env.ENABLE_TELEGRAM) {
+      patientReminderService = new PatientReminderService({
+        db,
+        calendarConfig,
+        sendTelegramMessage: dispatchMessage,
+        logger,
+        timezone: env.TIMEZONE,
+        hoursBefore: env.PATIENT_REMINDER_HOURS_BEFORE,
+        checkCron: env.PATIENT_REMINDER_CHECK_CRON,
+        adminChatId: env.TELEGRAM_ALLOWED_USER_IDS[0],
+      });
+    }
 
     // Verify live Google Calendar access on startup so sharing/permission issues show immediately
     void verifyGoogleCalendarConnection(calendarConfig).then((check) => {
@@ -163,6 +180,16 @@ async function bootstrap(): Promise<void> {
         );
       }
     });
+  }
+
+  if (env.ENABLE_TELEGRAM) {
+    toolRegistry.registerMany(
+      createPatientTools({
+        db,
+        sendTelegramMessage: dispatchMessage,
+        patientReminderService,
+      })
+    );
   }
 
   if (isNotionConfigured()) {
@@ -217,6 +244,7 @@ async function bootstrap(): Promise<void> {
       botToken: env.TELEGRAM_BOT_TOKEN,
       allowedUserIds: env.TELEGRAM_ALLOWED_USER_IDS,
       logger,
+      db,
       voiceService,
       onClearSession: (chatId) => orchestrator.clearSession('telegram', chatId),
     });
@@ -247,12 +275,13 @@ async function bootstrap(): Promise<void> {
     channels.set('whatsapp', whatsappChannel);
   }
 
-  // 7. Start Channels & Recover Scheduled Jobs
+  // 7. Start Channels, Recover Scheduled Jobs & Start Patient Reminder Monitor
   for (const adapter of channels.values()) {
     await adapter.start();
   }
 
   await schedulerManager.recoverJobs();
+  patientReminderService?.start();
 
   logger.info(
     {
@@ -274,6 +303,7 @@ async function bootstrap(): Promise<void> {
 
     try {
       schedulerManager.stopAll();
+      patientReminderService?.stop();
 
       for (const adapter of channels.values()) {
         await adapter.stop();

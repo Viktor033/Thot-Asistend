@@ -126,6 +126,10 @@ const envSchema = z
     GOOGLE_CLIENT_ID: z.string().optional().default(''),
     GOOGLE_CLIENT_SECRET: z.string().optional().default(''),
     GOOGLE_REFRESH_TOKEN: z.string().optional().default(''),
+
+    // Automated Patient Appointment Reminders (Telegram + Google Calendar)
+    PATIENT_REMINDER_HOURS_BEFORE: z.coerce.number().min(1).max(72).default(12),
+    PATIENT_REMINDER_CHECK_CRON: z.string().min(1).default('*/10 * * * *'),
   })
   .superRefine((data, ctx) => {
     const resolvedProvider =
