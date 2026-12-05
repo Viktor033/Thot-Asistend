@@ -248,6 +248,7 @@ async function bootstrap(): Promise<void> {
       logger,
       db,
       voiceService,
+      patientReminderService,
       onClearSession: (chatId) => orchestrator.clearSession('telegram', chatId),
     });
 

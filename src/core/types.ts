@@ -14,6 +14,11 @@ export interface IncomingMessage {
   metadata?: Record<string, unknown>;
 }
 
+export interface InlineButton {
+  text: string;
+  callbackData: string;
+}
+
 /**
  * Normalized outbound message sent through a Channel Adapter.
  */
@@ -23,6 +28,7 @@ export interface OutgoingMessage {
   text: string;
   parseMode?: 'Markdown' | 'HTML' | 'Plain';
   replyToMessageId?: string;
+  buttons?: InlineButton[][];
 }
 
 /**
@@ -173,14 +179,19 @@ export interface PatientRecord {
   updatedAt: string;
 }
 
+export type AppointmentResponseStatus = 'pending' | 'confirmed' | 'cancelled';
+
 /**
  * Audit record of appointment reminders already dispatched to patients.
  */
 export interface SentAppointmentReminderRecord {
   eventId: string;
+  token: string | null;
   patientId: number | null;
   telegramChatId: string;
   eventSummary: string;
   eventStartIso: string;
+  responseStatus: AppointmentResponseStatus;
+  respondedAt: string | null;
   sentAt: string;
 }

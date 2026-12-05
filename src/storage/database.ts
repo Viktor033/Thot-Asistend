@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import type {
+  AppointmentResponseStatus,
   ChannelType,
   ConversationMessage,
   MemoryRecord,
@@ -78,10 +79,13 @@ interface RawPatientRow {
 
 interface RawSentAppointmentReminderRow {
   event_id: string;
+  token: string | null;
   patient_id: number | null;
   telegram_chat_id: string;
   event_summary: string;
   event_start_iso: string;
+  response_status: AppointmentResponseStatus | null;
+  responded_at: string | null;
   sent_at: string;
 }
 
@@ -180,13 +184,32 @@ export class ThothDatabase {
 
       CREATE TABLE IF NOT EXISTS sent_appointment_reminders (
         event_id TEXT PRIMARY KEY,
+        token TEXT,
         patient_id INTEGER,
         telegram_chat_id TEXT NOT NULL,
         event_summary TEXT NOT NULL,
         event_start_iso TEXT NOT NULL,
+        response_status TEXT NOT NULL DEFAULT 'pending',
+        responded_at TEXT,
         sent_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
     `);
+
+    // Safe forward-compatible migrations for existing SQLite databases
+    const safeMigrations = [
+      `ALTER TABLE sent_appointment_reminders ADD COLUMN token TEXT`,
+      `ALTER TABLE sent_appointment_reminders ADD COLUMN response_status TEXT NOT NULL DEFAULT 'pending'`,
+      `ALTER TABLE sent_appointment_reminders ADD COLUMN responded_at TEXT`,
+      `CREATE INDEX IF NOT EXISTS idx_sent_appointment_reminders_token ON sent_appointment_reminders(token)`,
+    ];
+
+    for (const sql of safeMigrations) {
+      try {
+        this.db.exec(sql);
+      } catch {
+        // Ignore duplicate column error if already migrated
+      }
+    }
   }
 
   // ==========================================================================
@@ -659,6 +682,7 @@ export class ThothDatabase {
 
   public recordSentAppointmentReminder(params: {
     eventId: string;
+    token: string;
     patientId?: number | null;
     telegramChatId: string;
     eventSummary: string;
@@ -668,18 +692,45 @@ export class ThothDatabase {
       .prepare(
         `
       INSERT OR REPLACE INTO sent_appointment_reminders (
-        event_id, patient_id, telegram_chat_id, event_summary, event_start_iso, sent_at
+        event_id, token, patient_id, telegram_chat_id, event_summary, event_start_iso, response_status, responded_at, sent_at
       )
-      VALUES (?, ?, ?, ?, ?, datetime('now'))
+      VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, datetime('now'))
     `
       )
       .run(
         params.eventId,
+        params.token,
         params.patientId ?? null,
         params.telegramChatId,
         params.eventSummary,
         params.eventStartIso
       );
+  }
+
+  public getSentAppointmentReminderByToken(
+    token: string
+  ): SentAppointmentReminderRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM sent_appointment_reminders WHERE token = ?`)
+      .get(token.trim()) as unknown as RawSentAppointmentReminderRow | undefined;
+
+    return row ? this.mapSentAppointmentReminderRow(row) : null;
+  }
+
+  public updateAppointmentReminderResponse(
+    token: string,
+    status: 'confirmed' | 'cancelled'
+  ): boolean {
+    const info = this.db
+      .prepare(
+        `
+      UPDATE sent_appointment_reminders
+      SET response_status = ?, responded_at = datetime('now')
+      WHERE token = ?
+    `
+      )
+      .run(status, token.trim());
+    return Number(info.changes) > 0;
   }
 
   public listSentAppointmentReminders(
@@ -691,14 +742,23 @@ export class ThothDatabase {
       )
       .all(limit) as unknown as RawSentAppointmentReminderRow[];
 
-    return rows.map((r) => ({
-      eventId: r.event_id,
-      patientId: r.patient_id,
-      telegramChatId: r.telegram_chat_id,
-      eventSummary: r.event_summary,
-      eventStartIso: r.event_start_iso,
-      sentAt: r.sent_at,
-    }));
+    return rows.map((r) => this.mapSentAppointmentReminderRow(r));
+  }
+
+  private mapSentAppointmentReminderRow(
+    row: RawSentAppointmentReminderRow
+  ): SentAppointmentReminderRecord {
+    return {
+      eventId: row.event_id,
+      token: row.token ?? null,
+      patientId: row.patient_id,
+      telegramChatId: row.telegram_chat_id,
+      eventSummary: row.event_summary,
+      eventStartIso: row.event_start_iso,
+      responseStatus: row.response_status ?? 'pending',
+      respondedAt: row.responded_at ?? null,
+      sentAt: row.sent_at,
+    };
   }
 
   private mapPatientRow(row: RawPatientRow): PatientRecord {

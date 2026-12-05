@@ -5,6 +5,7 @@ import {
   KINESIOLOGY_SERVICES,
 } from '../config/clinic.services.js';
 import { AgentOrchestrator } from '../core/orchestrator.js';
+import type { PatientReminderService } from '../core/patient-reminder.service.js';
 import type {
   IncomingMessage,
   OutgoingMessage,
@@ -22,6 +23,7 @@ export interface TelegramChannelOptions {
   logger: Logger;
   db?: ThothDatabase;
   voiceService?: VoiceService;
+  patientReminderService?: PatientReminderService;
   onClearSession?: (chatId: string) => number;
 }
 
@@ -36,6 +38,7 @@ export class TelegramChannel implements ChannelAdapter {
   private readonly logger: Logger;
   private readonly db?: ThothDatabase;
   private readonly voiceService?: VoiceService;
+  private readonly patientReminderService?: PatientReminderService;
   private readonly onClearSession?: (chatId: string) => number;
   private messageHandler: IncomingMessageHandler | null = null;
   private isRunning = false;
@@ -51,6 +54,7 @@ export class TelegramChannel implements ChannelAdapter {
     this.logger = options.logger;
     this.db = options.db;
     this.voiceService = options.voiceService;
+    this.patientReminderService = options.patientReminderService;
     this.onClearSession = options.onClearSession;
 
     this.registerMiddlewaresAndHandlers();
@@ -108,32 +112,51 @@ export class TelegramChannel implements ChannelAdapter {
         ? replyMessageId
         : undefined;
 
+    let inlineKeyboard: InlineKeyboard | undefined;
+    if (message.buttons && message.buttons.length > 0) {
+      inlineKeyboard = new InlineKeyboard();
+      for (const row of message.buttons) {
+        for (const btn of row) {
+          inlineKeyboard.text(btn.text, btn.callbackData);
+        }
+        inlineKeyboard.row();
+      }
+    }
+
     for (let i = 0; i < chunks.length; i++) {
       const chunk = chunks[i]!;
+      const isLastChunk = i === chunks.length - 1;
       const replyParams =
         i === 0 && validReplyId
           ? { reply_parameters: { message_id: validReplyId } }
           : {};
+      const markupParams =
+        isLastChunk && inlineKeyboard ? { reply_markup: inlineKeyboard } : {};
 
       try {
         if (message.parseMode === 'Markdown') {
           await this.bot.api.sendMessage(message.chatId, chunk, {
             parse_mode: 'Markdown',
             ...replyParams,
+            ...markupParams,
           });
         } else if (message.parseMode === 'HTML') {
           await this.bot.api.sendMessage(message.chatId, chunk, {
             parse_mode: 'HTML',
             ...replyParams,
+            ...markupParams,
           });
         } else {
           await this.bot.api.sendMessage(message.chatId, chunk, {
             ...replyParams,
+            ...markupParams,
           });
         }
       } catch {
         // Fallback to plain text if Telegram rejects strict Markdown entities or reply target
-        await this.bot.api.sendMessage(message.chatId, chunk);
+        await this.bot.api.sendMessage(message.chatId, chunk, {
+          ...markupParams,
+        });
       }
     }
   }
@@ -205,9 +228,14 @@ export class TelegramChannel implements ChannelAdapter {
         return;
       }
 
-      // Handle interactive clinic menu button clicks from patients too
+      // Handle interactive clinic menu & appointment confirm/cancel button clicks from patients too
       if (ctx.callbackQuery?.data?.startsWith('clinic:')) {
         await this.handleClinicCallback(ctx, false);
+        return;
+      }
+
+      if (ctx.callbackQuery?.data?.startsWith('appt:')) {
+        await this.handleAppointmentCallback(ctx, false);
         return;
       }
 
@@ -215,10 +243,14 @@ export class TelegramChannel implements ChannelAdapter {
       await this.handlePatientMessage(ctx);
     });
 
-    // 2. Interactive Clinic Menu Callbacks (works for admin preview & patients)
+    // 2. Interactive Clinic Menu & Appointment Callbacks (works for admin preview & patients)
     this.bot.on('callback_query:data', async (ctx) => {
       if (ctx.callbackQuery.data.startsWith('clinic:')) {
         await this.handleClinicCallback(ctx, true);
+        return;
+      }
+      if (ctx.callbackQuery.data.startsWith('appt:')) {
+        await this.handleAppointmentCallback(ctx, true);
         return;
       }
       await ctx.answerCallbackQuery().catch(() => {});
@@ -564,6 +596,47 @@ export class TelegramChannel implements ChannelAdapter {
         parseMode: 'Markdown',
       });
     }
+  }
+
+  private async handleAppointmentCallback(
+    ctx: Context,
+    isAdmin: boolean
+  ): Promise<void> {
+    const data = ctx.callbackQuery?.data ?? '';
+    const chatId = ctx.chat?.id ? String(ctx.chat.id) : null;
+    await ctx.answerCallbackQuery().catch(() => {});
+
+    if (!chatId || !this.patientReminderService) {
+      return;
+    }
+
+    const parts = data.split(':');
+    const action = parts[1];
+    const token = parts[2];
+
+    if ((action !== 'confirm' && action !== 'cancel') || !token) {
+      return;
+    }
+
+    const result =
+      await this.patientReminderService.handleAppointmentButtonAction({
+        token,
+        action,
+        responderChatId: chatId,
+        isAdmin,
+      });
+
+    // Remove inline buttons once handled so the patient can't click confirm/cancel twice
+    if (result.ok) {
+      await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+    }
+
+    await this.sendMessage({
+      channel: 'telegram',
+      chatId,
+      text: result.patientMessage,
+      parseMode: 'Markdown',
+    });
   }
 
   /**

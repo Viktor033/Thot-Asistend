@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Cron } from 'croner';
 import type { Logger } from 'pino';
 import type { ThothDatabase } from '../storage/database.js';
@@ -164,6 +165,7 @@ export class PatientReminderService {
         }
 
         try {
+          const token = crypto.randomBytes(4).toString('hex');
           const formattedDateTime = this.formatAppointmentTime(startDate);
           const patientGreeting = matched.patientName
             ? `Hola *${matched.patientName}*`
@@ -177,24 +179,38 @@ export class PatientReminderService {
             `• *Fecha y hora:* ${formattedDateTime}`,
             event.location ? `• *Lugar:* ${event.location}` : null,
             '',
-            '¡Te esperamos!',
+            'Por favor confirmá tu asistencia con los botones de abajo:',
           ]
             .filter((line) => line !== null)
             .join('\n');
+
+          // Save token BEFORE dispatching so rapid clicks immediately after delivery always resolve
+          this.options.db.recordSentAppointmentReminder({
+            eventId: event.id,
+            token,
+            patientId: matched.patientId,
+            telegramChatId: matched.telegramChatId,
+            eventSummary: event.summary,
+            eventStartIso: event.start,
+          });
 
           await this.options.sendTelegramMessage({
             channel: 'telegram',
             chatId: matched.telegramChatId,
             text: reminderText,
             parseMode: 'Markdown',
-          });
-
-          this.options.db.recordSentAppointmentReminder({
-            eventId: event.id,
-            patientId: matched.patientId,
-            telegramChatId: matched.telegramChatId,
-            eventSummary: event.summary,
-            eventStartIso: event.start,
+            buttons: [
+              [
+                {
+                  text: '✅ Confirmo asistencia',
+                  callbackData: `appt:confirm:${token}`,
+                },
+                {
+                  text: '❌ Cancelar turno',
+                  callbackData: `appt:cancel:${token}`,
+                },
+              ],
+            ],
           });
 
           summary.remindersSent += 1;
@@ -248,6 +264,161 @@ export class PatientReminderService {
     }
 
     return summary;
+  }
+
+  /**
+   * Handles a patient's tap on "✅ Confirmo asistencia" or "❌ Cancelar turno"
+   * in their 12-hour Telegram reminder message.
+   */
+  public async handleAppointmentButtonAction(params: {
+    token: string;
+    action: 'confirm' | 'cancel';
+    responderChatId: string;
+    isAdmin: boolean;
+  }): Promise<{
+    ok: boolean;
+    alreadyHandled?: boolean;
+    patientMessage: string;
+  }> {
+    const { token, action, responderChatId, isAdmin } = params;
+    const record = this.options.db.getSentAppointmentReminderByToken(token);
+
+    if (!record) {
+      return {
+        ok: false,
+        patientMessage: '⚠️ Este recordatorio ya expiró o no fue encontrado.',
+      };
+    }
+
+    if (!isAdmin && record.telegramChatId !== responderChatId) {
+      return {
+        ok: false,
+        patientMessage: '⚠️ No tenés permiso para modificar este turno.',
+      };
+    }
+
+    if (record.responseStatus !== 'pending') {
+      return {
+        ok: true,
+        alreadyHandled: true,
+        patientMessage:
+          record.responseStatus === 'confirmed'
+            ? '✅ Este turno ya estaba confirmado.'
+            : '❌ Este turno ya había sido cancelado.',
+      };
+    }
+
+    const patient = this.options.db.getPatientByChatId(record.telegramChatId);
+    const patientName = patient?.name ?? `Paciente (${record.telegramChatId})`;
+    const startDate = new Date(record.eventStartIso);
+    const formattedTime = Number.isNaN(startDate.getTime())
+      ? record.eventStartIso
+      : this.formatAppointmentTime(startDate);
+
+    if (action === 'confirm') {
+      this.options.db.updateAppointmentReminderResponse(token, 'confirmed');
+
+      // Visually mark the event as confirmed in Google Calendar (non-fatal if already edited)
+      if (!record.eventSummary.startsWith('✅')) {
+        try {
+          await this.calendarClient.apiRequest({
+            method: 'PATCH',
+            pathSuffix: `/events/${encodeURIComponent(record.eventId)}`,
+            body: {
+              summary: `✅ ${record.eventSummary}`,
+            },
+          });
+        } catch (err) {
+          this.options.logger.warn(
+            {
+              eventId: record.eventId,
+              err: err instanceof Error ? err.message : String(err),
+            },
+            '[PATIENT-REMINDER] Could not prefix ✅ on Google Calendar event'
+          );
+        }
+      }
+
+      this.options.logger.info(
+        {
+          eventId: record.eventId,
+          patientName,
+          telegramChatId: record.telegramChatId,
+        },
+        '✅ [PATIENT-REMINDER] Patient confirmed appointment via inline button'
+      );
+
+      if (
+        this.options.adminChatId &&
+        this.options.adminChatId !== responderChatId
+      ) {
+        await this.options
+          .sendTelegramMessage({
+            channel: 'telegram',
+            chatId: this.options.adminChatId,
+            text: `✅ *Turno confirmado* — ${patientName}: *${record.eventSummary}* (${formattedTime})`,
+            parseMode: 'Markdown',
+          })
+          .catch(() => {});
+      }
+
+      return {
+        ok: true,
+        patientMessage: `✅ ¡Gracias! Tu turno quedó *confirmado*:\n• *${record.eventSummary}* — ${formattedTime}\n\n¡Te esperamos!`,
+      };
+    }
+
+    // action === 'cancel': delete from Google Calendar to free the slot immediately
+    try {
+      await this.calendarClient.apiRequest({
+        method: 'DELETE',
+        pathSuffix: `/events/${encodeURIComponent(record.eventId)}`,
+      });
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      // Ignore 404/410 if the event was already removed manually from Google Calendar
+      if (!errMsg.includes('404') && !errMsg.includes('410')) {
+        this.options.logger.error(
+          { eventId: record.eventId, err: errMsg },
+          '❌ [PATIENT-REMINDER] Failed to delete cancelled event from Google Calendar'
+        );
+        return {
+          ok: false,
+          patientMessage:
+            '⚠️ Hubo un error temporal al liberar tu turno en el calendario. Por favor intentá nuevamente en unos segundos.',
+        };
+      }
+    }
+
+    this.options.db.updateAppointmentReminderResponse(token, 'cancelled');
+
+    this.options.logger.info(
+      {
+        eventId: record.eventId,
+        patientName,
+        telegramChatId: record.telegramChatId,
+      },
+      '❌ [PATIENT-REMINDER] Patient cancelled appointment and freed Google Calendar slot'
+    );
+
+    if (
+      this.options.adminChatId &&
+      this.options.adminChatId !== responderChatId
+    ) {
+      await this.options
+        .sendTelegramMessage({
+          channel: 'telegram',
+          chatId: this.options.adminChatId,
+          text: `❌ *Turno cancelado y horario liberado* — ${patientName}: *${record.eventSummary}* (${formattedTime})`,
+          parseMode: 'Markdown',
+        })
+        .catch(() => {});
+    }
+
+    return {
+      ok: true,
+      patientMessage: `❌ Tu turno (*${record.eventSummary}* — ${formattedTime}) fue *cancelado* y liberamos el horario.\n\nSi querés pedir un nuevo turno, tocá /servicios.`,
+    };
   }
 
   /**
