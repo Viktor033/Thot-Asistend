@@ -21,6 +21,7 @@ import {
   createCalendarTools,
   verifyGoogleCalendarConnection,
 } from './tools/calendar.tool.js';
+import { createClinicTools } from './tools/clinic.tool.js';
 import { createMemoryTools } from './tools/memory.tool.js';
 import { createNotionTools } from './tools/notion.tool.js';
 import { createPatientTools } from './tools/patient.tool.js';
@@ -130,6 +131,7 @@ async function bootstrap(): Promise<void> {
   toolRegistry.registerMany(createMemoryTools(db));
   toolRegistry.registerMany(createSchedulerTools(schedulerManager, db));
   toolRegistry.registerMany(createVoiceTools(voiceService));
+  toolRegistry.registerMany(createClinicTools());
 
   let patientReminderService: PatientReminderService | undefined;
 

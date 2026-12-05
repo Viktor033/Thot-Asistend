@@ -1,5 +1,9 @@
-import { Bot, InputFile, type Context } from 'grammy';
+import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import type { Logger } from 'pino';
+import {
+  findClinicServiceById,
+  KINESIOLOGY_SERVICES,
+} from '../config/clinic.services.js';
 import { AgentOrchestrator } from '../core/orchestrator.js';
 import type {
   IncomingMessage,
@@ -35,6 +39,8 @@ export class TelegramChannel implements ChannelAdapter {
   private readonly onClearSession?: (chatId: string) => number;
   private messageHandler: IncomingMessageHandler | null = null;
   private isRunning = false;
+  // Tracks patients who clicked "Solicitar turno" and are typing their preferred day/time
+  private readonly pendingPatientBookings = new Map<string, string>();
 
   constructor(options: TelegramChannelOptions) {
     this.botToken = options.botToken;
@@ -199,23 +205,40 @@ export class TelegramChannel implements ChannelAdapter {
         return;
       }
 
-      // Non-admin users NEVER reach the AI agent; they can only register/update for appointment reminders
+      // Handle interactive clinic menu button clicks from patients too
+      if (ctx.callbackQuery?.data?.startsWith('clinic:')) {
+        await this.handleClinicCallback(ctx, false);
+        return;
+      }
+
+      // Non-admin users NEVER reach the AI agent; they can only browse services & request/receive reminders
       await this.handlePatientMessage(ctx);
     });
 
-    // 2. Built-in /start command
+    // 2. Interactive Clinic Menu Callbacks (works for admin preview & patients)
+    this.bot.on('callback_query:data', async (ctx) => {
+      if (ctx.callbackQuery.data.startsWith('clinic:')) {
+        await this.handleClinicCallback(ctx, true);
+        return;
+      }
+      await ctx.answerCallbackQuery().catch(() => {});
+    });
+
+    // 3. Built-in /servicios & /turnos command (interactive kinesiology menu)
+    this.bot.command(['servicios', 'turnos'], async (ctx) => {
+      await this.sendClinicServicesMenu(ctx);
+    });
+
+    // 4. Built-in /start command
     this.bot.command('start', async (ctx) => {
       const name = ctx.from?.first_name || 'there';
       await ctx.reply(
-        `👋 Hello ${name}! I am *Thoth*, your 24/7 personal AI assistant & workflow orchestrator.\n\n` +
-          `Here is what I can do:\n` +
-          `• 🧠 *Persistent Memory*: Tell me facts, preferences, or goals to remember.\n` +
-          `• ⏰ *Smart Reminders*: Ask me to schedule one-off or recurring cron reminders.\n` +
-          `• 🎙️ *Voice Messages*: Send me voice notes and I will listen and reply by voice & text.\n` +
-          `• 📋 *Notion Tasks*: Create, search, and update tasks in your Notion database.\n\n` +
-          `Commands:\n` +
-          `/clear — Reset current conversation history (keeps your saved memories & reminders)\n` +
-          `/id — Display your Telegram User ID & Chat ID`,
+        `👋 ¡Hola ${name}! Soy *Thoth*, tu asistente del consultorio kinesiológico.\n\n` +
+          `Comandos rápidos:\n` +
+          `• /servicios — Ver menú interactivo de consultas y tratamientos\n` +
+          `• /voice — Configurar idioma y voz\n` +
+          `• /clear — Limpiar historial del chat\n` +
+          `• /id — Ver tu User ID y Chat ID`,
         { parse_mode: 'Markdown' }
       );
     });
@@ -453,9 +476,100 @@ export class TelegramChannel implements ChannelAdapter {
     }
   }
 
+  private buildClinicServicesKeyboard(): InlineKeyboard {
+    const kb = new InlineKeyboard();
+    for (const service of KINESIOLOGY_SERVICES) {
+      kb.text(`${service.emoji} ${service.shortLabel}`, `clinic:svc:${service.id}`).row();
+    }
+    return kb;
+  }
+
+  private async sendClinicServicesMenu(
+    ctx: Context,
+    introText?: string
+  ): Promise<void> {
+    const text =
+      introText ??
+      '🏥 *Consultorio Kinesiológico — Tipos de Consulta y Tratamientos*\n\nSeleccioná una opción para ver detalles o solicitar un turno:';
+
+    await ctx.reply(text, {
+      parse_mode: 'Markdown',
+      reply_markup: this.buildClinicServicesKeyboard(),
+    });
+  }
+
+  private async handleClinicCallback(
+    ctx: Context,
+    isAdmin: boolean
+  ): Promise<void> {
+    const data = ctx.callbackQuery?.data ?? '';
+    const chatId = ctx.chat?.id ? String(ctx.chat.id) : null;
+    await ctx.answerCallbackQuery().catch(() => {});
+
+    if (!chatId) return;
+
+    if (data === 'clinic:list') {
+      this.pendingPatientBookings.delete(chatId);
+      await this.sendClinicServicesMenu(ctx);
+      return;
+    }
+
+    if (data.startsWith('clinic:svc:')) {
+      const serviceId = data.slice('clinic:svc:'.length);
+      const service = findClinicServiceById(serviceId);
+      if (!service) return;
+
+      const kb = new InlineKeyboard()
+        .text('📅 Solicitar turno', `clinic:book:${service.id}`)
+        .row()
+        .text('⬅️ Ver todos los servicios', 'clinic:list');
+
+      const detail = [
+        `${service.emoji} *${service.name}*`,
+        `⏱️ *Duración:* ${service.durationMinutes} minutos`,
+        `📂 *Área:* ${service.category}`,
+        '',
+        service.description,
+        '',
+        `💡 _${service.preparation}_`,
+      ].join('\n');
+
+      await ctx.reply(detail, {
+        parse_mode: 'Markdown',
+        reply_markup: kb,
+      });
+      return;
+    }
+
+    if (data.startsWith('clinic:book:')) {
+      const serviceId = data.slice('clinic:book:'.length);
+      const service = findClinicServiceById(serviceId);
+      if (!service) return;
+
+      if (isAdmin) {
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId,
+          text: `📅 Para agendar *${service.name}* (${service.durationMinutes} min), escribime o mandame un audio con el paciente y horario.\nEj: _"Agendá ${service.name} con Juan Pérez mañana a las 16"_`,
+          parseMode: 'Markdown',
+        });
+        return;
+      }
+
+      this.pendingPatientBookings.set(chatId, service.id);
+      await this.sendMessage({
+        channel: 'telegram',
+        chatId,
+        text: `📅 Elegiste *${service.name}* (${service.durationMinutes} min).\n\nEscribí qué *día y horario* preferís (ej: _"Martes a la tarde"_ o _"Mañana a las 16"_) y le enviamos la solicitud al kinesiólogo para confirmar tu turno.`,
+        parseMode: 'Markdown',
+      });
+    }
+  }
+
   /**
    * Handles messages from non-admin Telegram users (patients) exclusively for
-   * opting in/out of automated appointment reminders — never invokes the LLM.
+   * browsing kinesiology services, requesting appointments, and opting in/out of
+   * automated appointment reminders — never invokes the LLM.
    */
   private async handlePatientMessage(ctx: Context): Promise<void> {
     const chatId = ctx.chat?.id ? String(ctx.chat.id) : null;
@@ -475,6 +589,7 @@ export class TelegramChannel implements ChannelAdapter {
     const username = ctx.from?.username ?? null;
 
     if (text === '/start' || text.startsWith('/start ')) {
+      this.pendingPatientBookings.delete(chatId);
       const customName = text.slice('/start'.length).trim();
       const patient = this.db.upsertPatient({
         name: customName || defaultName,
@@ -488,21 +603,25 @@ export class TelegramChannel implements ChannelAdapter {
         '🏥 Registered patient via Telegram /start for automated appointment reminders'
       );
 
-      await this.sendMessage({
-        channel: 'telegram',
-        chatId,
-        text: `👋 ¡Hola *${patient.name}*!\n\nQuedaste registrado/a para recibir recordatorios automáticos de tus turnos por Telegram.\n\n• Para corregir tu nombre completo enviá: \`/nombre Tu Nombre Apellido\`\n• Para dejar de recibir recordatorios enviá: \`/baja\``,
-        parseMode: 'Markdown',
-      });
+      await this.sendClinicServicesMenu(
+        ctx,
+        `👋 ¡Hola *${patient.name}*! Bienvenido/a al *Consultorio Kinesiológico*.\n\nQuedaste registrado/a para recibir recordatorios automáticos 12 hs antes de tus turnos.\n\nElegí una consulta o tratamiento para ver info o pedir turno:`
+      );
 
       if (this.primaryAdminChatId && this.primaryAdminChatId !== chatId) {
         await this.sendMessage({
           channel: 'telegram',
           chatId: this.primaryAdminChatId,
-          text: `📋 Nuevo paciente registrado para recordatorios: *${patient.name}* (ID: \`${chatId}\`)`,
+          text: `📋 Nuevo paciente registrado: *${patient.name}* (ID: \`${chatId}\`)`,
           parseMode: 'Markdown',
         }).catch(() => {});
       }
+      return;
+    }
+
+    if (text === '/servicios' || text === '/turnos') {
+      this.pendingPatientBookings.delete(chatId);
+      await this.sendClinicServicesMenu(ctx);
       return;
     }
 
@@ -528,13 +647,14 @@ export class TelegramChannel implements ChannelAdapter {
       await this.sendMessage({
         channel: 'telegram',
         chatId,
-        text: `✅ Nombre actualizado a *${patient.name}* para tus recordatorios de turnos.`,
+        text: `✅ Nombre actualizado a *${patient.name}* para tus turnos y recordatorios.`,
         parseMode: 'Markdown',
       });
       return;
     }
 
     if (text === '/baja') {
+      this.pendingPatientBookings.delete(chatId);
       this.db.setPatientActive(chatId, false);
       await this.sendMessage({
         channel: 'telegram',
@@ -544,12 +664,47 @@ export class TelegramChannel implements ChannelAdapter {
       return;
     }
 
-    await this.sendMessage({
-      channel: 'telegram',
-      chatId,
-      text: '👋 Este canal es solo para recordatorios automáticos de turnos.\nPara registrarte enviá /start o para actualizar tu nombre enviá `/nombre Tu Nombre Apellido`.',
-      parseMode: 'Markdown',
-    });
+    // If patient previously tapped "📅 Solicitar turno", forward their preferred day/time to the kinesiologist
+    const pendingServiceId = this.pendingPatientBookings.get(chatId);
+    if (pendingServiceId && text) {
+      this.pendingPatientBookings.delete(chatId);
+      const service = findClinicServiceById(pendingServiceId);
+      const patient =
+        this.db.getPatientByChatId(chatId) ??
+        this.db.upsertPatient({
+          name: defaultName,
+          telegramChatId: chatId,
+          telegramUsername: username,
+          active: true,
+        });
+
+      await this.sendMessage({
+        channel: 'telegram',
+        chatId,
+        text: `✅ ¡Solicitud enviada!\n• *Servicio:* ${service?.name ?? pendingServiceId}\n• *Preferencia:* ${text}\n\nTe avisaremos por acá apenas quede confirmado tu turno.`,
+        parseMode: 'Markdown',
+      });
+
+      if (this.primaryAdminChatId && this.primaryAdminChatId !== chatId) {
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId: this.primaryAdminChatId,
+          text: [
+            '🗓️ *Nueva solicitud de turno*',
+            `• *Paciente:* ${patient.name} (ID: \`${chatId}\`)`,
+            `• *Servicio:* ${service?.emoji ?? ''} ${service?.name ?? pendingServiceId} (${service?.durationMinutes ?? 45} min)`,
+            `• *Horario pedido:* ${text}`,
+          ].join('\n'),
+          parseMode: 'Markdown',
+        }).catch(() => {});
+      }
+      return;
+    }
+
+    await this.sendClinicServicesMenu(
+      ctx,
+      '👋 Elegí un servicio del consultorio para ver detalles o solicitar un turno:\n_(También podés usar `/nombre Tu Nombre` o `/baja`)_'
+    );
   }
 
   private chunkText(text: string, maxLength: number): string[] {

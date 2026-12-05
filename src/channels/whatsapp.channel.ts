@@ -13,6 +13,7 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino, { type Logger } from 'pino';
 import qrcode from 'qrcode-terminal';
+import { formatClinicServicesList } from '../config/clinic.services.js';
 import { AgentOrchestrator } from '../core/orchestrator.js';
 import type {
   IncomingMessage,
@@ -545,6 +546,8 @@ export class WhatsAppChannel implements ChannelAdapter {
       rawTextForTriggerCheck.startsWith('/modo ') ||
       rawTextForTriggerCheck === '/voice' ||
       rawTextForTriggerCheck.startsWith('/voice ') ||
+      rawTextForTriggerCheck === '/servicios' ||
+      rawTextForTriggerCheck === '/turnos' ||
       rawTextForTriggerCheck === '/id' ||
       rawTextForTriggerCheck === '/clear';
     const prefixMatchOnRaw = this.matchTriggerPrefix(rawTextForTriggerCheck);
@@ -640,6 +643,22 @@ export class WhatsAppChannel implements ChannelAdapter {
           channel: 'whatsapp',
           chatId: remoteJid,
           text: reply,
+        },
+        msg
+      );
+      return;
+    }
+
+    if (
+      rawTextForTriggerCheck === '/servicios' ||
+      rawTextForTriggerCheck === '/turnos'
+    ) {
+      if (key.id) this.processedMessageIds.set(key.id, Date.now());
+      await this.sendMessage(
+        {
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: formatClinicServicesList(),
         },
         msg
       );
