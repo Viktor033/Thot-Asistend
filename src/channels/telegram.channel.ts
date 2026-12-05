@@ -74,6 +74,7 @@ export class TelegramChannel implements ChannelAdapter {
         this.logger.info(
           {
             botUsername: botInfo.username,
+            botLink: `https://t.me/${botInfo.username}`,
             botId: botInfo.id,
             allowedUsersCount: this.allowedUserIds.size,
             voiceEnabled: Boolean(this.voiceService),
@@ -181,7 +182,19 @@ export class TelegramChannel implements ChannelAdapter {
     // 1. Admin Allowlist Guard + Safe Patient Self-Registration for Reminders
     this.bot.use(async (ctx: Context, next) => {
       const userId = ctx.from?.id ? String(ctx.from.id) : null;
-      if (userId && this.allowedUserIds.has(userId)) {
+      const isAdmin = Boolean(userId && this.allowedUserIds.has(userId));
+
+      this.logger.info(
+        {
+          userId,
+          chatId: ctx.chat?.id ? String(ctx.chat.id) : null,
+          username: ctx.from?.username ?? null,
+          isAdmin,
+        },
+        '[TG] Incoming Telegram update received'
+      );
+
+      if (isAdmin) {
         await next();
         return;
       }
@@ -475,19 +488,20 @@ export class TelegramChannel implements ChannelAdapter {
         '🏥 Registered patient via Telegram /start for automated appointment reminders'
       );
 
-      await ctx.reply(
-        `👋 ¡Hola *${patient.name}*!\n\nQuedaste registrado/a para recibir recordatorios automáticos de tus turnos por Telegram.\n\n• Para corregir tu nombre completo enviá: \`/nombre Tu Nombre Apellido\`\n• Para dejar de recibir recordatorios enviá: \`/baja\``,
-        { parse_mode: 'Markdown' }
-      );
+      await this.sendMessage({
+        channel: 'telegram',
+        chatId,
+        text: `👋 ¡Hola *${patient.name}*!\n\nQuedaste registrado/a para recibir recordatorios automáticos de tus turnos por Telegram.\n\n• Para corregir tu nombre completo enviá: \`/nombre Tu Nombre Apellido\`\n• Para dejar de recibir recordatorios enviá: \`/baja\``,
+        parseMode: 'Markdown',
+      });
 
       if (this.primaryAdminChatId && this.primaryAdminChatId !== chatId) {
-        await this.bot.api
-          .sendMessage(
-            this.primaryAdminChatId,
-            `📋 Nuevo paciente registrado para recordatorios: *${patient.name}* (ID: \`${chatId}\`)`,
-            { parse_mode: 'Markdown' }
-          )
-          .catch(() => {});
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId: this.primaryAdminChatId,
+          text: `📋 Nuevo paciente registrado para recordatorios: *${patient.name}* (ID: \`${chatId}\`)`,
+          parseMode: 'Markdown',
+        }).catch(() => {});
       }
       return;
     }
@@ -495,8 +509,11 @@ export class TelegramChannel implements ChannelAdapter {
     if (text.startsWith('/nombre ')) {
       const updatedName = text.slice('/nombre '.length).trim();
       if (!updatedName) {
-        await ctx.reply('Indicá tu nombre completo así: `/nombre Juan Pérez`', {
-          parse_mode: 'Markdown',
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId,
+          text: 'Indicá tu nombre completo así: `/nombre Juan Pérez`',
+          parseMode: 'Markdown',
         });
         return;
       }
@@ -508,25 +525,31 @@ export class TelegramChannel implements ChannelAdapter {
         active: true,
       });
 
-      await ctx.reply(
-        `✅ Nombre actualizado a *${patient.name}* para tus recordatorios de turnos.`,
-        { parse_mode: 'Markdown' }
-      );
+      await this.sendMessage({
+        channel: 'telegram',
+        chatId,
+        text: `✅ Nombre actualizado a *${patient.name}* para tus recordatorios de turnos.`,
+        parseMode: 'Markdown',
+      });
       return;
     }
 
     if (text === '/baja') {
       this.db.setPatientActive(chatId, false);
-      await ctx.reply(
-        '🔕 Se desactivaron los recordatorios automáticos. Si querés volver a activarlos más adelante, enviá /start.'
-      );
+      await this.sendMessage({
+        channel: 'telegram',
+        chatId,
+        text: '🔕 Se desactivaron los recordatorios automáticos. Si querés volver a activarlos más adelante, enviá /start.',
+      });
       return;
     }
 
-    await ctx.reply(
-      '👋 Este canal es solo para recordatorios automáticos de turnos.\nPara registrarte enviá /start o para actualizar tu nombre enviá `/nombre Tu Nombre Apellido`.',
-      { parse_mode: 'Markdown' }
-    );
+    await this.sendMessage({
+      channel: 'telegram',
+      chatId,
+      text: '👋 Este canal es solo para recordatorios automáticos de turnos.\nPara registrarte enviá /start o para actualizar tu nombre enviá `/nombre Tu Nombre Apellido`.',
+      parseMode: 'Markdown',
+    });
   }
 
   private chunkText(text: string, maxLength: number): string[] {
