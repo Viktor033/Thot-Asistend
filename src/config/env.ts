@@ -130,6 +130,23 @@ const envSchema = z
     // Automated Patient Appointment Reminders (Telegram + Google Calendar)
     PATIENT_REMINDER_HOURS_BEFORE: z.coerce.number().min(1).max(72).default(12),
     PATIENT_REMINDER_CHECK_CRON: z.string().min(1).default('*/10 * * * *'),
+
+    // Clinic Self-Service Booking Business Hours
+    CLINIC_WORK_DAYS: z
+      .string()
+      .optional()
+      .default('1,2,3,4,5')
+      .transform((val) =>
+        val
+          .split(',')
+          .map((d) => Number(d.trim()))
+          .filter((n) => Number.isInteger(n) && n >= 0 && n <= 6)
+      ),
+    CLINIC_START_HOUR: z.coerce.number().int().min(0).max(23).default(9),
+    CLINIC_END_HOUR: z.coerce.number().int().min(1).max(24).default(19),
+    CLINIC_SLOT_STEP_MINUTES: z.coerce.number().int().min(15).max(120).default(60),
+    CLINIC_BOOKING_DAYS_AHEAD: z.coerce.number().int().min(1).max(14).default(7),
+    CLINIC_MIN_LEAD_HOURS: z.coerce.number().min(0).max(48).default(2),
   })
   .superRefine((data, ctx) => {
     const resolvedProvider =

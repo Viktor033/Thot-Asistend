@@ -4,6 +4,7 @@ import {
   findClinicServiceById,
   KINESIOLOGY_SERVICES,
 } from '../config/clinic.services.js';
+import type { ClinicBookingService } from '../core/clinic-booking.service.js';
 import { AgentOrchestrator } from '../core/orchestrator.js';
 import type { PatientReminderService } from '../core/patient-reminder.service.js';
 import type {
@@ -24,6 +25,7 @@ export interface TelegramChannelOptions {
   db?: ThothDatabase;
   voiceService?: VoiceService;
   patientReminderService?: PatientReminderService;
+  clinicBookingService?: ClinicBookingService;
   onClearSession?: (chatId: string) => number;
 }
 
@@ -39,6 +41,7 @@ export class TelegramChannel implements ChannelAdapter {
   private readonly db?: ThothDatabase;
   private readonly voiceService?: VoiceService;
   private readonly patientReminderService?: PatientReminderService;
+  private readonly clinicBookingService?: ClinicBookingService;
   private readonly onClearSession?: (chatId: string) => number;
   private messageHandler: IncomingMessageHandler | null = null;
   private isRunning = false;
@@ -55,6 +58,7 @@ export class TelegramChannel implements ChannelAdapter {
     this.db = options.db;
     this.voiceService = options.voiceService;
     this.patientReminderService = options.patientReminderService;
+    this.clinicBookingService = options.clinicBookingService;
     this.onClearSession = options.onClearSession;
 
     this.registerMiddlewaresAndHandlers();
@@ -551,8 +555,12 @@ export class TelegramChannel implements ChannelAdapter {
       const service = findClinicServiceById(serviceId);
       if (!service) return;
 
+      const bookLabel = this.clinicBookingService?.isReady()
+        ? '📅 Ver horarios disponibles'
+        : '📅 Solicitar turno';
+
       const kb = new InlineKeyboard()
-        .text('📅 Solicitar turno', `clinic:book:${service.id}`)
+        .text(bookLabel, `clinic:book:${service.id}`)
         .row()
         .text('⬅️ Ver todos los servicios', 'clinic:list');
 
@@ -578,6 +586,56 @@ export class TelegramChannel implements ChannelAdapter {
       const service = findClinicServiceById(serviceId);
       if (!service) return;
 
+      // Self-service booking with real Google Calendar free slots
+      if (this.clinicBookingService?.isReady()) {
+        await ctx.replyWithChatAction('typing').catch(() => {});
+        try {
+          const days = await this.clinicBookingService.getAvailableDays(service.id);
+          if (days.length === 0) {
+            await this.sendMessage({
+              channel: 'telegram',
+              chatId,
+              text: `😔 No hay horarios libres en los próximos días para *${service.name}*.`,
+              parseMode: 'Markdown',
+            });
+            return;
+          }
+
+          const kb = new InlineKeyboard();
+          for (let i = 0; i < days.length; i++) {
+            const d = days[i]!;
+            kb.text(
+              `📅 ${d.label} (${d.freeSlotsCount})`,
+              `clinic:day:${service.id}:${d.compactDate}`
+            );
+            if (i % 2 === 1 || i === days.length - 1) {
+              kb.row();
+            }
+          }
+          kb.text('⬅️ Cambiar servicio', 'clinic:list');
+
+          await ctx.reply(
+            `📅 *${service.name}* (${service.durationMinutes} min)\n\nElegí el *día* que preferís:`,
+            {
+              parse_mode: 'Markdown',
+              reply_markup: kb,
+            }
+          );
+        } catch (err) {
+          this.logger.error(
+            { err: err instanceof Error ? err.message : String(err), serviceId },
+            '[CLINIC-BOOKING] Failed to load available days'
+          );
+          await this.sendMessage({
+            channel: 'telegram',
+            chatId,
+            text: '⚠️ No pude consultar la disponibilidad en este momento. Probá nuevamente en unos segundos.',
+          });
+        }
+        return;
+      }
+
+      // Fallback manual request when Google Calendar is not configured
       if (isAdmin) {
         await this.sendMessage({
           channel: 'telegram',
@@ -595,6 +653,119 @@ export class TelegramChannel implements ChannelAdapter {
         text: `📅 Elegiste *${service.name}* (${service.durationMinutes} min).\n\nEscribí qué *día y horario* preferís (ej: _"Martes a la tarde"_ o _"Mañana a las 16"_) y le enviamos la solicitud al kinesiólogo para confirmar tu turno.`,
         parseMode: 'Markdown',
       });
+      return;
+    }
+
+    if (data.startsWith('clinic:day:')) {
+      if (!this.clinicBookingService?.isReady()) return;
+      const parts = data.split(':');
+      const serviceId = parts[2];
+      const compactDate = parts[3];
+      if (!serviceId || !compactDate) return;
+
+      const service = findClinicServiceById(serviceId);
+      if (!service) return;
+
+      await ctx.replyWithChatAction('typing').catch(() => {});
+      try {
+        const { dayLabel, slots } =
+          await this.clinicBookingService.getAvailableSlotsForDay(
+            service.id,
+            compactDate
+          );
+
+        if (slots.length === 0) {
+          await this.sendMessage({
+            channel: 'telegram',
+            chatId,
+            text: `😔 Ya no quedan horarios libres el *${dayLabel}*. Elegí otro día.`,
+            parseMode: 'Markdown',
+          });
+          return;
+        }
+
+        const kb = new InlineKeyboard();
+        for (let i = 0; i < slots.length; i++) {
+          const s = slots[i]!;
+          kb.text(
+            `🕒 ${s.timeLabel}`,
+            `clinic:slot:${service.id}:${compactDate}:${s.compactTime}`
+          );
+          if (i % 3 === 2 || i === slots.length - 1) {
+            kb.row();
+          }
+        }
+        kb.text('⬅️ Cambiar día', `clinic:book:${service.id}`);
+
+        await ctx.reply(
+          `🕒 *${service.name}* — *${dayLabel}*\n\nTocá un horario libre para agendar tu turno:`,
+          {
+            parse_mode: 'Markdown',
+            reply_markup: kb,
+          }
+        );
+      } catch (err) {
+        this.logger.error(
+          { err: err instanceof Error ? err.message : String(err), serviceId, compactDate },
+          '[CLINIC-BOOKING] Failed to load free slots for day'
+        );
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId,
+          text: '⚠️ Error al consultar horarios libres. Probá nuevamente en unos segundos.',
+        });
+      }
+      return;
+    }
+
+    if (data.startsWith('clinic:slot:')) {
+      if (!this.clinicBookingService?.isReady()) return;
+      const parts = data.split(':');
+      const serviceId = parts[2];
+      const compactDate = parts[3];
+      const compactTime = parts[4];
+      if (!serviceId || !compactDate || !compactTime) return;
+
+      const existingPatient = this.db?.getPatientByChatId(chatId);
+      const fallbackName =
+        [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ') ||
+        ctx.from?.username ||
+        `Paciente ${chatId}`;
+      const patientName = existingPatient?.name || fallbackName;
+
+      await ctx.replyWithChatAction('typing').catch(() => {});
+      try {
+        const result = await this.clinicBookingService.bookSlot({
+          serviceId,
+          compactDate,
+          compactTime,
+          patientName,
+          telegramChatId: chatId,
+          telegramUsername: ctx.from?.username ?? null,
+          isAdmin,
+        });
+
+        if (result.ok) {
+          await ctx.editMessageReplyMarkup({ reply_markup: undefined }).catch(() => {});
+        }
+
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId,
+          text: result.message,
+          parseMode: 'Markdown',
+        });
+      } catch (err) {
+        this.logger.error(
+          { err: err instanceof Error ? err.message : String(err), serviceId, compactDate, compactTime },
+          '[CLINIC-BOOKING] Failed to book slot'
+        );
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId,
+          text: '⚠️ No pude agendar ese horario. Probá nuevamente en unos segundos.',
+        });
+      }
     }
   }
 

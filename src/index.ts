@@ -8,6 +8,7 @@ import {
   isNotionConfigured,
   resolveActiveLLMProvider,
 } from './config/env.js';
+import { ClinicBookingService } from './core/clinic-booking.service.js';
 import { AgentOrchestrator } from './core/orchestrator.js';
 import { PatientReminderService } from './core/patient-reminder.service.js';
 import { PromptBuilder } from './core/prompts.js';
@@ -134,6 +135,7 @@ async function bootstrap(): Promise<void> {
   toolRegistry.registerMany(createClinicTools());
 
   let patientReminderService: PatientReminderService | undefined;
+  let clinicBookingService: ClinicBookingService | undefined;
 
   if (isGoogleCalendarConfigured()) {
     const calendarConfig = {
@@ -157,6 +159,21 @@ async function bootstrap(): Promise<void> {
         timezone: env.TIMEZONE,
         hoursBefore: env.PATIENT_REMINDER_HOURS_BEFORE,
         checkCron: env.PATIENT_REMINDER_CHECK_CRON,
+        adminChatId: env.TELEGRAM_ALLOWED_USER_IDS[0],
+      });
+
+      clinicBookingService = new ClinicBookingService({
+        db,
+        calendarConfig,
+        sendTelegramMessage: dispatchMessage,
+        logger,
+        timezone: env.TIMEZONE,
+        workDays: env.CLINIC_WORK_DAYS,
+        startHour: env.CLINIC_START_HOUR,
+        endHour: env.CLINIC_END_HOUR,
+        slotStepMinutes: env.CLINIC_SLOT_STEP_MINUTES,
+        daysAhead: env.CLINIC_BOOKING_DAYS_AHEAD,
+        minLeadHours: env.CLINIC_MIN_LEAD_HOURS,
         adminChatId: env.TELEGRAM_ALLOWED_USER_IDS[0],
       });
     }
@@ -249,6 +266,7 @@ async function bootstrap(): Promise<void> {
       db,
       voiceService,
       patientReminderService,
+      clinicBookingService,
       onClearSession: (chatId) => orchestrator.clearSession('telegram', chatId),
     });
 
