@@ -91,17 +91,6 @@ export class PromptBuilder {
       '</persistent_user_memory>',
     ].join('\n');
 
-    const toolLines =
-      tools.length > 0
-        ? tools.map((t) => `- ${t.name}: ${t.description}`)
-        : ['(No tools registered)'];
-
-    const toolSection = [
-      '<available_tools>',
-      ...toolLines,
-      '</available_tools>',
-    ].join('\n');
-
     const channelFormattingSection =
       context.channel === 'whatsapp'
         ? [
@@ -121,12 +110,15 @@ export class PromptBuilder {
             '</channel_formatting_rules>',
           ].join('\n');
 
+    // Note: Tool schemas are already provided natively via the LLM API's `tools` parameter;
+    // omit duplicating them here to keep prompt token usage compact.
+    void tools;
+
     return [
       basePrompt,
       runtimeSection,
       channelFormattingSection,
       memorySection,
-      toolSection,
     ].join('\n\n');
   }
 }

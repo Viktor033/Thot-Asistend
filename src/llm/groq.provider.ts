@@ -168,6 +168,7 @@ export class GroqProvider implements LLMProvider {
   }): Promise<GenerateTurnOutput> {
     const { targetModel, maxAttempts, messages, tools, temperature } = params;
     let lastError: unknown;
+    let currentMessages = messages;
 
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
@@ -177,7 +178,7 @@ export class GroqProvider implements LLMProvider {
             model: targetModel,
             attempt,
             maxAttempts,
-            messagesCount: messages.length,
+            messagesCount: currentMessages.length,
             toolsCount: tools.length,
           },
           '[GROQ] Sending chat/completions request to Groq API'
@@ -185,7 +186,7 @@ export class GroqProvider implements LLMProvider {
 
         const payload: Record<string, unknown> = {
           model: targetModel,
-          messages,
+          messages: currentMessages,
           temperature,
         };
 
@@ -210,6 +211,29 @@ export class GroqProvider implements LLMProvider {
             ? Math.ceil(Number(retryAfterHeader) * 1000)
             : undefined;
 
+          // If request exceeds model TPM limit (HTTP 413), trim older conversation messages and retry
+          if (response.status === 413 && currentMessages.length > 3) {
+            const systemMsg = currentMessages[0];
+            const tail = currentMessages.slice(-4);
+            const firstUserIdx = tail.findIndex((m) => m.role === 'user');
+            const compactedTail =
+              firstUserIdx >= 0 ? tail.slice(firstUserIdx) : tail.slice(-1);
+
+            currentMessages = systemMsg
+              ? [systemMsg, ...compactedTail]
+              : compactedTail;
+
+            this.logger?.warn(
+              {
+                model: targetModel,
+                attempt,
+                newMessagesCount: currentMessages.length,
+              },
+              '[GROQ] HTTP 413 payload too large — compacted conversation history and retrying...'
+            );
+            continue;
+          }
+
           // If Groq returns 400 tool_use_failed (model generated malformed tool call syntax),
           // retry the same turn once without tools so the user still gets a clean text reply
           if (
@@ -231,7 +255,7 @@ export class GroqProvider implements LLMProvider {
                 },
                 body: JSON.stringify({
                   model: targetModel,
-                  messages,
+                  messages: currentMessages,
                   temperature,
                 }),
               }
@@ -451,12 +475,13 @@ export class GroqProvider implements LLMProvider {
 
   private isTransientOrModelUnavailableError(err: unknown): boolean {
     if (this.isTransientError(err)) return true;
-    if (err instanceof GroqHttpError && err.status === 404) {
+    if (err instanceof GroqHttpError && (err.status === 404 || err.status === 413)) {
       return true;
     }
     const msg = (err instanceof Error ? err.message : String(err)).toUpperCase();
     return (
       msg.includes('404') ||
+      msg.includes('413') ||
       msg.includes('MODEL_NOT_FOUND') ||
       msg.includes('DECOMMISSIONED')
     );

@@ -135,10 +135,15 @@ export class AgentOrchestrator {
       'Processing incoming message'
     );
 
-    // 1. Load prior conversation history and append new user message
-    const history: ConversationMessage[] = db.getSessionHistory(
+    // 1. Load prior conversation history (compacting old tool blobs to save tokens) and append new user message
+    const rawHistory: ConversationMessage[] = db.getSessionHistory(
       sessionId,
       maxHistoryMessages
+    );
+    const history: ConversationMessage[] = rawHistory.filter(
+      (msg) =>
+        msg.role === 'user' ||
+        (msg.role === 'assistant' && Boolean(msg.content) && !msg.toolCalls?.length)
     );
 
     const userTurn: ConversationMessage = {
@@ -157,7 +162,7 @@ export class AgentOrchestrator {
       iteration += 1;
 
       // Refresh memories on each iteration so newly saved memories are immediately visible
-      const memories = db.listMemories(context.userId, 40);
+      const memories = db.listMemories(context.userId, 20);
       const systemInstruction = promptBuilder.buildSystemInstruction({
         context: { ...context, now: new Date() },
         memories,

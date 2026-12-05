@@ -21,6 +21,10 @@ data/
 # WhatsApp Multi-File Auth State
 auth_whatsapp/
 
+# Google Cloud / Calendar Credentials
+credentials/
+*service-account*.json
+
 # Logs
 logs/
 *.log

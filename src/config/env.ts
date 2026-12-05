@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import dotenv from 'dotenv';
 import { z } from 'zod';
 
@@ -32,7 +34,7 @@ const envSchema = z
     // Storage & Prompt Paths
     DATABASE_PATH: z.string().min(1).default('./data/thoth.db'),
     SYSTEM_PROMPT_PATH: z.string().min(1).default('./prompts/system.md'),
-    MAX_HISTORY_MESSAGES: z.coerce.number().int().min(2).max(200).default(25),
+    MAX_HISTORY_MESSAGES: z.coerce.number().int().min(2).max(200).default(12),
     MAX_TOOL_ITERATIONS: z.coerce.number().int().min(1).max(25).default(8),
 
     // LLM Provider Selection ('gemini' | 'groq' | 'auto')
@@ -92,6 +94,21 @@ const envSchema = z
     // WhatsApp configuration (used when ENABLE_WHATSAPP=true)
     WHATSAPP_AUTH_DIR: z.string().min(1).default('./auth_whatsapp'),
     WHATSAPP_ALLOWED_JIDS: commaSeparatedList,
+    WHATSAPP_TRIGGER_MODE: z
+      .enum(['selected', 'all'])
+      .optional()
+      .default('selected'),
+    WHATSAPP_TRIGGER_PREFIXES: z
+      .string()
+      .optional()
+      .default('thoth,!thoth,/t')
+      .transform((val) =>
+        val
+          .split(',')
+          .map((item) => item.trim().toLowerCase())
+          .filter(Boolean)
+      ),
+    WHATSAPP_TRIGGER_EMOJI: z.string().min(1).default('🤖'),
 
     // Optional Notion configuration
     NOTION_API_KEY: z.string().optional().default(''),
@@ -100,6 +117,15 @@ const envSchema = z
     NOTION_STATUS_PROPERTY: z.string().default('Status'),
     NOTION_DUE_DATE_PROPERTY: z.string().default('Due Date'),
     NOTION_PRIORITY_PROPERTY: z.string().default('Priority'),
+
+    // Optional Google Calendar configuration (Service Account OR OAuth2)
+    GOOGLE_CALENDAR_ID: z.string().optional().default('primary'),
+    GOOGLE_SERVICE_ACCOUNT_KEY_PATH: z.string().optional().default(''),
+    GOOGLE_SERVICE_ACCOUNT_EMAIL: z.string().optional().default(''),
+    GOOGLE_PRIVATE_KEY: z.string().optional().default(''),
+    GOOGLE_CLIENT_ID: z.string().optional().default(''),
+    GOOGLE_CLIENT_SECRET: z.string().optional().default(''),
+    GOOGLE_REFRESH_TOKEN: z.string().optional().default(''),
   })
   .superRefine((data, ctx) => {
     const resolvedProvider =
@@ -179,3 +205,19 @@ export const resolveActiveLLMProvider = (): 'gemini' | 'groq' => {
 
 export const isNotionConfigured = (): boolean =>
   Boolean(env.NOTION_API_KEY && env.NOTION_TASKS_DATABASE_ID);
+
+export const isGoogleCalendarConfigured = (): boolean => {
+  const hasKeyFile = Boolean(
+    env.GOOGLE_SERVICE_ACCOUNT_KEY_PATH &&
+      fs.existsSync(path.resolve(process.cwd(), env.GOOGLE_SERVICE_ACCOUNT_KEY_PATH))
+  );
+  const hasInlineServiceAccount = Boolean(
+    env.GOOGLE_SERVICE_ACCOUNT_EMAIL && env.GOOGLE_PRIVATE_KEY
+  );
+  const hasOAuth = Boolean(
+    env.GOOGLE_CLIENT_ID &&
+      env.GOOGLE_CLIENT_SECRET &&
+      env.GOOGLE_REFRESH_TOKEN
+  );
+  return hasKeyFile || hasInlineServiceAccount || hasOAuth;
+};

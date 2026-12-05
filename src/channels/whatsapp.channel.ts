@@ -24,17 +24,23 @@ import type {
   IncomingMessageHandler,
 } from './channel.interface.js';
 
+export type WhatsAppTriggerMode = 'selected' | 'all';
+
 export interface WhatsAppChannelOptions {
   authDir: string;
   allowedJids: string[];
   logger: Logger;
   voiceService?: VoiceService;
+  triggerMode?: WhatsAppTriggerMode;
+  triggerPrefixes?: string[];
+  triggerEmoji?: string;
   onClearSession?: (chatId: string) => number;
 }
 
 const WHATSAPP_MAX_MESSAGE_LENGTH = 4000;
 const OUTBOUND_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const MAX_MESSAGE_AGE_SECONDS = 120; // Ignore historical messages older than 2 minutes
+const MAX_RECENT_MESSAGES_CACHE = 500;
 const BOT_REPLY_PREFIX = '🤖 *Thoth:*\n';
 
 export class WhatsAppChannel implements ChannelAdapter {
@@ -45,17 +51,21 @@ export class WhatsAppChannel implements ChannelAdapter {
   private readonly logger: Logger;
   private readonly voiceService?: VoiceService;
   private readonly onClearSession?: (chatId: string) => number;
+  private triggerMode: WhatsAppTriggerMode;
+  private readonly triggerPrefixes: string[];
+  private readonly triggerEmoji: string;
   private messageHandler: IncomingMessageHandler | null = null;
   private socket: WASocket | null = null;
   private isStopping = false;
   private reconnectTimer: NodeJS.Timeout | null = null;
 
-  // Anti-loop & deduplication caches
+  // Anti-loop, deduplication & recent messages cache (for emoji reaction selection)
   private readonly sentMessageIds = new Map<string, number>();
   private readonly recentOutboundTexts = new Map<string, number>();
   private readonly recentOutboundAudioBytes = new Map<number, number>();
   private readonly processedMessageIds = new Map<string, number>();
   private readonly sentMessagePayloads = new Map<string, proto.IMessage>();
+  private readonly recentMessagesById = new Map<string, proto.IWebMessageInfo>();
   private consoleFilterInstalled = false;
 
   constructor(options: WhatsAppChannelOptions) {
@@ -63,6 +73,13 @@ export class WhatsAppChannel implements ChannelAdapter {
     this.logger = options.logger;
     this.voiceService = options.voiceService;
     this.onClearSession = options.onClearSession;
+    this.triggerMode = options.triggerMode ?? 'selected';
+    this.triggerPrefixes = (
+      options.triggerPrefixes ?? ['thoth', '!thoth', '/t']
+    )
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean);
+    this.triggerEmoji = (options.triggerEmoji ?? '🤖').trim();
 
     // Normalize whitelist entries to support both full JIDs (e.g. 5491122334455@s.whatsapp.net)
     // and raw phone numbers (e.g. +5491122334455 or 5491122334455)
@@ -106,7 +123,10 @@ export class WhatsAppChannel implements ChannelAdapter {
     this.logger.info('WhatsApp channel stopped');
   }
 
-  public async sendMessage(message: OutgoingMessage): Promise<void> {
+  public async sendMessage(
+    message: OutgoingMessage,
+    quotedMsg?: proto.IWebMessageInfo
+  ): Promise<void> {
     if (!this.socket) {
       throw new Error('WhatsApp socket is not connected.');
     }
@@ -119,19 +139,26 @@ export class WhatsAppChannel implements ChannelAdapter {
       : `${BOT_REPLY_PREFIX}${message.text}`;
 
     const chunks = this.chunkText(payloadText, WHATSAPP_MAX_MESSAGE_LENGTH);
-    for (const chunk of chunks) {
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]!;
       const normalizedChunk = chunk.trim();
       this.recentOutboundTexts.set(normalizedChunk, Date.now());
 
       this.logger.info(
         {
           chatId: message.chatId,
+          quoted: Boolean(i === 0 && quotedMsg),
           preview: normalizedChunk.slice(0, 100),
         },
         '[WA-DEBUG] Sending outbound WhatsApp reply...'
       );
 
-      const sent = await this.socket.sendMessage(message.chatId, { text: chunk });
+      const sendOpts = i === 0 && quotedMsg ? { quoted: quotedMsg } : undefined;
+      const sent = await this.socket.sendMessage(
+        message.chatId,
+        { text: chunk },
+        sendOpts
+      );
       const sentId = sent?.key?.id;
       if (sentId) {
         this.sentMessageIds.set(sentId, Date.now());
@@ -150,7 +177,8 @@ export class WhatsAppChannel implements ChannelAdapter {
   private async sendVoiceReply(
     chatId: string,
     text: string,
-    scopedUserId: string
+    scopedUserId: string,
+    quotedMsg?: proto.IWebMessageInfo
   ): Promise<void> {
     if (!this.socket || !this.voiceService) return;
 
@@ -161,11 +189,15 @@ export class WhatsAppChannel implements ChannelAdapter {
       // Pre-register byte size so self-chat echoes arriving mid-flight never trigger a loop
       this.recentOutboundAudioBytes.set(audio.buffer.length, Date.now());
 
-      const sent = await this.socket.sendMessage(chatId, {
-        audio: audio.buffer,
-        mimetype: audio.mimeType,
-        ptt: true,
-      });
+      const sent = await this.socket.sendMessage(
+        chatId,
+        {
+          audio: audio.buffer,
+          mimetype: audio.mimeType,
+          ptt: true,
+        },
+        quotedMsg ? { quoted: quotedMsg } : undefined
+      );
 
       const sentId = sent?.key?.id;
       if (sentId) {
@@ -350,6 +382,9 @@ export class WhatsAppChannel implements ChannelAdapter {
             userLid: botLid,
             userName: sock.user?.name,
             whitelistActive: this.allowedJids.size > 0,
+            triggerMode: this.triggerMode,
+            triggerPrefixes: this.triggerPrefixes,
+            triggerEmoji: this.triggerEmoji,
           },
           'WhatsApp channel connected and ready'
         );
@@ -477,6 +512,18 @@ export class WhatsAppChannel implements ChannelAdapter {
       return;
     }
 
+    // 4a. Check if this is an emoji reaction selecting an earlier message (e.g. reacting with 🤖)
+    const reaction = this.extractReactionMessage(msg.message);
+    if (reaction) {
+      await this.handleReactionTrigger(reaction, remoteJid, key.remoteJidAlt);
+      return;
+    }
+
+    // Cache recent 1:1 messages by ID so reacting with 🤖 later can retrieve & answer them
+    if (key.id) {
+      this.cacheRecentMessage(key.id, msg);
+    }
+
     // Log raw 1:1 / self candidate message now that background group noise is filtered out
     this.logger.info(
       {
@@ -485,14 +532,27 @@ export class WhatsAppChannel implements ChannelAdapter {
         remoteJid,
         remoteJidAlt: key.remoteJidAlt ?? null,
         fromMe: Boolean(key.fromMe),
+        triggerMode: this.triggerMode,
         pushName: msg.pushName ?? null,
         messageObjectKeys: Object.keys(msg.message),
       },
       '[WA-1:1] Incoming private/self WhatsApp message detected'
     );
 
+    const rawTextForTriggerCheck = this.extractMessageText(msg.message)?.trim() ?? '';
+    const startsWithCommand =
+      rawTextForTriggerCheck === '/modo' ||
+      rawTextForTriggerCheck.startsWith('/modo ') ||
+      rawTextForTriggerCheck === '/voice' ||
+      rawTextForTriggerCheck.startsWith('/voice ') ||
+      rawTextForTriggerCheck === '/id' ||
+      rawTextForTriggerCheck === '/clear';
+    const prefixMatchOnRaw = this.matchTriggerPrefix(rawTextForTriggerCheck);
+
     if (key.fromMe) {
-      if (!this.isSelfChat(remoteJid, key.remoteJidAlt)) {
+      const isSelf = this.isSelfChat(remoteJid, key.remoteJidAlt);
+      // Allow fromMe in third-party chats ONLY if the user explicitly selected it via prefix or slash command
+      if (!isSelf && !prefixMatchOnRaw.matched && !startsWithCommand) {
         this.logger.info(
           {
             remoteJid,
@@ -501,7 +561,7 @@ export class WhatsAppChannel implements ChannelAdapter {
             botUserLid:
               (this.socket?.user as { lid?: string } | undefined)?.lid ?? null,
           },
-          '[WA-1:1] Skipped: fromMe message was sent to another person, not your self-chat'
+          '[WA-1:1] Skipped: fromMe message in third-party chat without trigger prefix'
         );
         return;
       }
@@ -520,14 +580,129 @@ export class WhatsAppChannel implements ChannelAdapter {
       return;
     }
 
-    // 6. Extract text OR audio payload (unwrapping deviceSentMessage / ephemeral / viewOnce wrappers)
-    let text = this.extractMessageText(msg.message)?.trim() ?? '';
+    // 6. Extract quoted/selected message context (if user swipe-replied to a message)
+    const quotedContext = this.extractQuotedContext(msg.message);
+
+    // 7. Built-in utility commands (/id, /clear, /voice, /modo) — always active regardless of triggerMode
+    if (rawTextForTriggerCheck === '/id') {
+      if (key.id) this.processedMessageIds.set(key.id, Date.now());
+      await this.sendMessage(
+        {
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: `🪪 *WhatsApp JID*: \`${remoteJid}\``,
+        },
+        msg
+      );
+      return;
+    }
+
+    if (rawTextForTriggerCheck === '/clear') {
+      if (key.id) this.processedMessageIds.set(key.id, Date.now());
+      const deletedCount = this.onClearSession
+        ? this.onClearSession(remoteJid)
+        : 0;
+      await this.sendMessage(
+        {
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: `🧹 Cleared ${deletedCount} conversation messages from this WhatsApp session. Your persistent memories and scheduled reminders remain intact.`,
+        },
+        msg
+      );
+      return;
+    }
+
+    if (
+      rawTextForTriggerCheck === '/voice' ||
+      rawTextForTriggerCheck.startsWith('/voice ')
+    ) {
+      if (key.id) this.processedMessageIds.set(key.id, Date.now());
+      if (!this.voiceService) {
+        await this.sendMessage(
+          {
+            channel: 'whatsapp',
+            chatId: remoteJid,
+            text: '⚠️ El servicio de voz no está habilitado.',
+          },
+          msg
+        );
+        return;
+      }
+      const scopedUserId = AgentOrchestrator.buildScopedUserId(
+        'whatsapp',
+        remoteJid
+      );
+      const rawArgs = rawTextForTriggerCheck.slice('/voice'.length).trim();
+      const reply = this.voiceService.handleVoiceCommand(scopedUserId, rawArgs);
+      await this.sendMessage(
+        {
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: reply,
+        },
+        msg
+      );
+      return;
+    }
+
+    if (
+      rawTextForTriggerCheck === '/modo' ||
+      rawTextForTriggerCheck.startsWith('/modo ')
+    ) {
+      if (key.id) this.processedMessageIds.set(key.id, Date.now());
+      const arg = rawTextForTriggerCheck.slice('/modo'.length).trim().toLowerCase();
+      const reply = this.handleModeCommand(arg);
+      await this.sendMessage(
+        {
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: reply,
+        },
+        msg
+      );
+      return;
+    }
+
+    // 8. Enforce Selected-Message Mode BEFORE downloading audio or calling LLM
+    if (this.triggerMode === 'selected') {
+      const hasAudio = Boolean(this.extractAudioMessage(msg.message));
+      const isReplyingToThoth = Boolean(quotedContext?.isThothMessage);
+      const isSelfQuote = Boolean(key.fromMe && this.isSelfChat(remoteJid, key.remoteJidAlt) && quotedContext?.quotedText);
+
+      // In 'selected' mode:
+      // - Text messages trigger if: starts with trigger prefix (thoth / !thoth / /t), OR replies to Thoth, OR quotes a message in self-chat
+      // - Audio messages trigger ONLY if: replies directly to Thoth OR is selected via 🤖 emoji reaction
+      const isSelected =
+        prefixMatchOnRaw.matched ||
+        isReplyingToThoth ||
+        isSelfQuote;
+
+      if (!isSelected) {
+        this.logger.info(
+          {
+            remoteJid,
+            id: key.id,
+            hasAudio,
+            triggerMode: this.triggerMode,
+            prefixes: this.triggerPrefixes,
+            triggerEmoji: this.triggerEmoji,
+          },
+          '[WA-1:1] Ignored in "selected" mode (no trigger prefix, Thoth quote, or 🤖 reaction — cached in case you react with 🤖)'
+        );
+        return;
+      }
+    }
+
+    // 9. Extract text OR audio payload (unwrapping deviceSentMessage / ephemeral / viewOnce wrappers)
+    let text = prefixMatchOnRaw.matched
+      ? prefixMatchOnRaw.cleanedText
+      : rawTextForTriggerCheck;
     let incomingWasAudio = false;
 
-    if (!text) {
+    if (!text && !prefixMatchOnRaw.matched) {
       const audioInfo = this.extractAudioMessage(msg.message);
       if (audioInfo) {
-        // Race-safe anti-loop check for self-chat outbound voice replies
         const audioByteLength = audioInfo.audioMessage.fileLength
           ? Number(audioInfo.audioMessage.fileLength)
           : 0;
@@ -544,82 +719,36 @@ export class WhatsAppChannel implements ChannelAdapter {
         }
 
         if (!this.voiceService) {
-          await this.sendMessage({
-            channel: 'whatsapp',
-            chatId: remoteJid,
-            text: '⚠️ Recibí tu audio, pero el servicio de voz no está habilitado.',
-          });
+          await this.sendMessage(
+            {
+              channel: 'whatsapp',
+              chatId: remoteJid,
+              text: '⚠️ Recibí tu audio, pero el servicio de voz no está habilitado.',
+            },
+            msg
+          );
           return;
         }
 
-        // Mark processed early to prevent duplicate STT work on notify+append
         if (key.id) {
           this.processedMessageIds.set(key.id, Date.now());
         }
 
-        try {
-          await this.socket?.sendPresenceUpdate('composing', remoteJid).catch(() => {});
-          this.logger.info(
-            {
-              remoteJid,
-              id: key.id,
-              mimetype: audioInfo.audioMessage.mimetype ?? 'audio/ogg',
-              seconds: audioInfo.audioMessage.seconds ?? null,
-              ptt: Boolean(audioInfo.audioMessage.ptt),
-            },
-            '🎙️ [WA-VOICE] Downloading incoming WhatsApp audio message...'
-          );
-
-          const mediaMsg = {
-            ...msg,
-            message: audioInfo.unwrappedMessage,
-          };
-
-          const audioBuffer = (await downloadMediaMessage(
-            mediaMsg as any,
-            'buffer',
-            {},
-            {
-              logger: pino({ level: 'silent' }) as any,
-              reuploadRequest: this.socket!.updateMediaMessage,
-            }
-          )) as Buffer;
-
-          const scopedUserId = AgentOrchestrator.buildScopedUserId(
-            'whatsapp',
-            remoteJid
-          );
-
-          text = await this.voiceService.transcribeAudio({
-            buffer: audioBuffer,
-            mimeType: audioInfo.audioMessage.mimetype || 'audio/ogg',
-            userId: scopedUserId,
-          });
-
-          if (!text) {
-            await this.sendMessage({
-              channel: 'whatsapp',
-              chatId: remoteJid,
-              text: '🎙️ Recibí tu audio pero no pude detectar palabras claras. ¿Podés repetirlo?',
-            });
-            return;
-          }
-
-          incomingWasAudio = true;
-        } catch (err) {
-          const errorMsg = err instanceof Error ? err.message : String(err);
-          this.logger.error(
-            { err: errorMsg, remoteJid },
-            '[WA-VOICE] Error downloading or transcribing WhatsApp audio'
-          );
-          await this.sendMessage({
-            channel: 'whatsapp',
-            chatId: remoteJid,
-            text: `⚠️ *Aviso:* ${errorMsg}`,
-          });
+        const transcribed = await this.downloadAndTranscribeAudio(
+          msg,
+          audioInfo,
+          remoteJid
+        );
+        if (!transcribed) {
           return;
         }
+        text = transcribed;
+        incomingWasAudio = true;
       }
+    }
+
+    if (!text && quotedContext?.quotedText && prefixMatchOnRaw.matched) {
+      text = 'Analizá y respondé este mensaje seleccionado.';
     }
 
     if (!text) {
@@ -650,88 +779,252 @@ export class WhatsAppChannel implements ChannelAdapter {
       this.processedMessageIds.set(key.id, Date.now());
     }
 
+    const promptText = quotedContext?.quotedText
+      ? `[Mensaje seleccionado/citado]: "${quotedContext.quotedText}"\n\n[Pedido del usuario]: ${text}`
+      : text;
+
+    await this.dispatchToOrchestratorAndReply({
+      targetMsg: msg,
+      remoteJid,
+      remoteJidAlt: key.remoteJidAlt,
+      fromMe: Boolean(key.fromMe),
+      pushName: msg.pushName || undefined,
+      rawUserText: text,
+      promptText,
+      incomingWasAudio,
+    });
+  }
+
+  private async handleReactionTrigger(
+    reaction: proto.Message.IReactionMessage,
+    remoteJid: string,
+    remoteJidAlt?: string
+  ): Promise<void> {
+    const emoji = (reaction.text ?? '').trim();
+    const targetKeyId = reaction.key?.id;
+
+    if (!emoji || emoji !== this.triggerEmoji || !targetKeyId) {
+      return;
+    }
+
+    if (!this.isAuthorizedJid(remoteJid, remoteJidAlt)) {
+      return;
+    }
+
+    if (this.sentMessageIds.has(targetKeyId)) {
+      this.logger.debug(
+        { targetKeyId, remoteJid },
+        '[WA-SELECT] Ignored reaction on Thoth own outbound message'
+      );
+      return;
+    }
+
+    const targetMsg = this.recentMessagesById.get(targetKeyId);
+    if (!targetMsg || !targetMsg.message) {
+      this.logger.info(
+        { targetKeyId, remoteJid, emoji },
+        '[WA-SELECT] Reaction received for a message not in recent memory cache'
+      );
+      await this.sendMessage({
+        channel: 'whatsapp',
+        chatId: remoteJid,
+        text: `⚠️ Ese mensaje es anterior al último reinicio y no está en mi caché reciente. Podés *responderlo/citarlo* escribiendo \`${this.triggerPrefixes[0] ?? 'thoth'}\` para que lo lea igual.`,
+      });
+      return;
+    }
+
+    const reactionDedupKey = `react:${targetKeyId}`;
+    if (this.processedMessageIds.has(reactionDedupKey)) {
+      return;
+    }
+    this.processedMessageIds.set(reactionDedupKey, Date.now());
+
     this.logger.info(
-      {
-        chatMode: key.fromMe ? 'self-chat' : 'external-1:1',
-        incomingWasAudio,
-        remoteJid,
-        remoteJidAlt: key.remoteJidAlt ?? null,
-        id: key.id,
-        textPreview: text.slice(0, 100),
-      },
-      '✅ [WA-1:1] Message passed all filters — forwarding to Thoth Agent!'
+      { targetKeyId, remoteJid, emoji },
+      '🎯 [WA-SELECT] Message selected via emoji reaction — processing with Thoth!'
     );
 
-    // 7. Built-in utility commands (/id, /clear, /voice)
-    if (text === '/id') {
-      await this.sendMessage({
-        channel: 'whatsapp',
-        chatId: remoteJid,
-        text: `🪪 *WhatsApp JID*: \`${remoteJid}\``,
-      });
-      return;
+    let text = this.extractMessageText(targetMsg.message)?.trim() ?? '';
+    let incomingWasAudio = false;
+
+    if (!text) {
+      const audioInfo = this.extractAudioMessage(targetMsg.message);
+      if (audioInfo && this.voiceService) {
+        const transcribed = await this.downloadAndTranscribeAudio(
+          targetMsg,
+          audioInfo,
+          remoteJid
+        );
+        if (!transcribed) return;
+        text = transcribed;
+        incomingWasAudio = true;
+      }
     }
 
-    if (text === '/clear') {
-      const deletedCount = this.onClearSession
-        ? this.onClearSession(remoteJid)
-        : 0;
-      await this.sendMessage({
-        channel: 'whatsapp',
-        chatId: remoteJid,
-        text: `🧹 Cleared ${deletedCount} conversation messages from this WhatsApp session. Your persistent memories and scheduled reminders remain intact.`,
-      });
-      return;
-    }
-
-    if (text === '/voice' || text.startsWith('/voice ')) {
-      if (!this.voiceService) {
-        await this.sendMessage({
+    if (!text) {
+      await this.sendMessage(
+        {
           channel: 'whatsapp',
           chatId: remoteJid,
-          text: '⚠️ El servicio de voz no está habilitado.',
-        });
-        return;
-      }
+          text: '⚠️ El mensaje que seleccionaste con reacción no contiene texto ni audio.',
+        },
+        targetMsg
+      );
+      return;
+    }
+
+    await this.dispatchToOrchestratorAndReply({
+      targetMsg,
+      remoteJid,
+      remoteJidAlt,
+      fromMe: Boolean(targetMsg.key?.fromMe),
+      pushName: targetMsg.pushName || undefined,
+      rawUserText: text,
+      promptText: text,
+      incomingWasAudio,
+    });
+  }
+
+  private async downloadAndTranscribeAudio(
+    msg: proto.IWebMessageInfo,
+    audioInfo: {
+      audioMessage: proto.Message.IAudioMessage;
+      unwrappedMessage: proto.IMessage;
+    },
+    remoteJid: string
+  ): Promise<string | null> {
+    if (!this.voiceService) return null;
+
+    try {
+      await this.socket?.sendPresenceUpdate('composing', remoteJid).catch(() => {});
+      this.logger.info(
+        {
+          remoteJid,
+          id: msg.key?.id,
+          mimetype: audioInfo.audioMessage.mimetype ?? 'audio/ogg',
+          seconds: audioInfo.audioMessage.seconds ?? null,
+          ptt: Boolean(audioInfo.audioMessage.ptt),
+        },
+        '🎙️ [WA-VOICE] Downloading incoming WhatsApp audio message...'
+      );
+
+      const mediaMsg = {
+        ...msg,
+        message: audioInfo.unwrappedMessage,
+      };
+
+      const audioBuffer = (await downloadMediaMessage(
+        mediaMsg as any,
+        'buffer',
+        {},
+        {
+          logger: pino({ level: 'silent' }) as any,
+          reuploadRequest: this.socket!.updateMediaMessage,
+        }
+      )) as Buffer;
+
       const scopedUserId = AgentOrchestrator.buildScopedUserId(
         'whatsapp',
         remoteJid
       );
-      const rawArgs = text.slice('/voice'.length).trim();
-      const reply = this.voiceService.handleVoiceCommand(scopedUserId, rawArgs);
-      await this.sendMessage({
-        channel: 'whatsapp',
-        chatId: remoteJid,
-        text: reply,
+
+      const transcript = await this.voiceService.transcribeAudio({
+        buffer: audioBuffer,
+        mimeType: audioInfo.audioMessage.mimetype || 'audio/ogg',
+        userId: scopedUserId,
       });
-      return;
+
+      if (!transcript) {
+        await this.sendMessage(
+          {
+            channel: 'whatsapp',
+            chatId: remoteJid,
+            text: '🎙️ Recibí tu audio pero no pude detectar palabras claras. ¿Podés repetirlo?',
+          },
+          msg
+        );
+        return null;
+      }
+
+      return transcript;
+    } catch (err) {
+      const errorMsg = err instanceof Error ? err.message : String(err);
+      this.logger.error(
+        { err: errorMsg, remoteJid },
+        '[WA-VOICE] Error downloading or transcribing WhatsApp audio'
+      );
+      await this.sendMessage(
+        {
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: `⚠️ *Aviso:* ${errorMsg}`,
+        },
+        msg
+      );
+      return null;
     }
+  }
+
+  private async dispatchToOrchestratorAndReply(params: {
+    targetMsg: proto.IWebMessageInfo;
+    remoteJid: string;
+    remoteJidAlt?: string;
+    fromMe: boolean;
+    pushName?: string;
+    rawUserText: string;
+    promptText: string;
+    incomingWasAudio: boolean;
+  }): Promise<void> {
+    const {
+      targetMsg,
+      remoteJid,
+      remoteJidAlt,
+      fromMe,
+      pushName,
+      rawUserText,
+      promptText,
+      incomingWasAudio,
+    } = params;
 
     if (!this.messageHandler) {
-      await this.sendMessage({
-        channel: 'whatsapp',
-        chatId: remoteJid,
-        text: 'Thoth orchestrator is still initializing. Please try again in a moment.',
-      });
+      await this.sendMessage(
+        {
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: 'Thoth orchestrator is still initializing. Please try again in a moment.',
+        },
+        targetMsg
+      );
       return;
     }
 
+    this.logger.info(
+      {
+        chatMode: fromMe ? 'self-chat' : 'external-1:1',
+        incomingWasAudio,
+        remoteJid,
+        remoteJidAlt: remoteJidAlt ?? null,
+        id: targetMsg.key?.id ?? null,
+        textPreview: rawUserText.slice(0, 100),
+      },
+      '✅ [WA-1:1] Selected message passed all filters — forwarding to Thoth Agent!'
+    );
+
     const incoming: IncomingMessage = {
-      id: key.id ?? `${Date.now()}`,
+      id: targetMsg.key?.id ?? `${Date.now()}`,
       channel: 'whatsapp',
       userId: remoteJid,
-      userName: msg.pushName || undefined,
+      userName: pushName,
       chatId: remoteJid,
-      text,
-      timestamp: msg.messageTimestamp
-        ? new Date(Number(msg.messageTimestamp) * 1000)
+      text: promptText,
+      timestamp: targetMsg.messageTimestamp
+        ? new Date(Number(targetMsg.messageTimestamp) * 1000)
         : new Date(),
       metadata: {
         incomingWasAudio,
       },
     };
 
-    // 8. Send "composing" presence indicator while the LLM processes the turn
     const presenceInterval = setInterval(() => {
       void this.socket?.sendPresenceUpdate('composing', remoteJid).catch(() => {});
     }, 4000);
@@ -739,7 +1032,12 @@ export class WhatsAppChannel implements ChannelAdapter {
     try {
       await this.socket?.sendPresenceUpdate('composing', remoteJid);
       this.logger.info(
-        { remoteJid, id: incoming.id, incomingWasAudio, textPreview: text.slice(0, 80) },
+        {
+          remoteJid,
+          id: incoming.id,
+          incomingWasAudio,
+          textPreview: rawUserText.slice(0, 80),
+        },
         '[WA-1:1] Calling Thoth Orchestrator / Active LLM Provider...'
       );
 
@@ -757,14 +1055,17 @@ export class WhatsAppChannel implements ChannelAdapter {
 
       if (replyText) {
         const displayText = incomingWasAudio
-          ? `🎙️ _"${text}"_\n\n${replyText}`
+          ? `🎙️ _"${rawUserText}"_\n\n${replyText}`
           : replyText;
 
-        await this.sendMessage({
-          channel: 'whatsapp',
-          chatId: remoteJid,
-          text: displayText,
-        });
+        await this.sendMessage(
+          {
+            channel: 'whatsapp',
+            chatId: remoteJid,
+            text: displayText,
+          },
+          targetMsg
+        );
 
         const scopedUserId = AgentOrchestrator.buildScopedUserId(
           'whatsapp',
@@ -775,11 +1076,16 @@ export class WhatsAppChannel implements ChannelAdapter {
           this.voiceService?.shouldReplyWithAudio({
             userId: scopedUserId,
             incomingWasAudio,
-            userText: text,
+            userText: rawUserText,
           })
         ) {
           clearInterval(presenceInterval);
-          await this.sendVoiceReply(remoteJid, replyText, scopedUserId);
+          await this.sendVoiceReply(
+            remoteJid,
+            replyText,
+            scopedUserId,
+            targetMsg
+          );
         }
       }
     } catch (err) {
@@ -788,15 +1094,151 @@ export class WhatsAppChannel implements ChannelAdapter {
         { err: errorMsg, remoteJid },
         '[WA-DEBUG] Error handling WhatsApp message (LLM or send failure)'
       );
-      await this.sendMessage({
-        channel: 'whatsapp',
-        chatId: remoteJid,
-        text: `⚠️ *Aviso:* ${errorMsg}`,
-      });
+      await this.sendMessage(
+        {
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: `⚠️ *Aviso:* ${errorMsg}`,
+        },
+        targetMsg
+      );
     } finally {
       clearInterval(presenceInterval);
       void this.socket?.sendPresenceUpdate('paused', remoteJid).catch(() => {});
     }
+  }
+
+  private handleModeCommand(arg: string): string {
+    if (arg === 'selected' || arg === 'seleccionados') {
+      this.triggerMode = 'selected';
+      return (
+        `🎯 *Modo de WhatsApp cambiado a:* \`selected\` (solo mensajes seleccionados).\n\n` +
+        `Ahora solo responderé cuando selecciones un mensaje:\n` +
+        `• Reaccionando con *${this.triggerEmoji}* a cualquier mensaje (texto o audio)\n` +
+        `• Empezando con uno de estos prefijos: ${this.triggerPrefixes.map((p) => `\`${p}\``).join(', ')}\n` +
+        `• Respondiendo/citando un mensaje anterior de Thoth (o citando un mensaje en tu auto-chat)`
+      );
+    }
+
+    if (arg === 'all' || arg === 'todos') {
+      this.triggerMode = 'all';
+      return `💬 *Modo de WhatsApp cambiado a:* \`all\` (responderá todos los mensajes privados 1:1 permitidos).`;
+    }
+
+    return [
+      `⚙️ *Modo actual de WhatsApp:* \`${this.triggerMode}\``,
+      '',
+      `• *Prefijos activadores*: ${this.triggerPrefixes.map((p) => `\`${p}\``).join(', ')}`,
+      `• *Emoji selector*: ${this.triggerEmoji}`,
+      '',
+      '*Cómo seleccionar mensajes para que Thoth responda:*',
+      `1. Reaccioná con ${this.triggerEmoji} sobre cualquier mensaje (texto o audio).`,
+      `2. Deslizá para *responder/citar* un mensaje escribiendo \`${this.triggerPrefixes[0] ?? 'thoth'} <tu pedido>\`.`,
+      `3. Respondé directamente a una respuesta previa de Thoth.`,
+      '',
+      '*Cambiar modo:*',
+      '• `/modo selected` — Solo mensajes seleccionados',
+      '• `/modo all` — Todos los mensajes 1:1',
+    ].join('\n');
+  }
+
+  private matchTriggerPrefix(text: string): {
+    matched: boolean;
+    cleanedText: string;
+  } {
+    const trimmed = text.trim();
+    if (!trimmed) return { matched: false, cleanedText: '' };
+
+    const lower = trimmed.toLowerCase();
+    for (const prefix of this.triggerPrefixes) {
+      if (lower === prefix) {
+        return { matched: true, cleanedText: '' };
+      }
+      if (
+        lower.startsWith(prefix) &&
+        /^[\s,:;!?-]/.test(trimmed.slice(prefix.length))
+      ) {
+        const cleaned = trimmed
+          .slice(prefix.length)
+          .replace(/^[\s,:;-]+/, '')
+          .trim();
+        return { matched: true, cleanedText: cleaned };
+      }
+    }
+
+    return { matched: false, cleanedText: trimmed };
+  }
+
+  private cacheRecentMessage(id: string, msg: proto.IWebMessageInfo): void {
+    this.recentMessagesById.set(id, msg);
+    if (this.recentMessagesById.size > MAX_RECENT_MESSAGES_CACHE) {
+      const oldestKey = this.recentMessagesById.keys().next().value;
+      if (oldestKey) {
+        this.recentMessagesById.delete(oldestKey);
+      }
+    }
+  }
+
+  private extractReactionMessage(
+    message: proto.IMessage | null | undefined
+  ): proto.Message.IReactionMessage | null {
+    if (!message) return null;
+    if (message.reactionMessage) return message.reactionMessage;
+    if (message.deviceSentMessage?.message) {
+      return this.extractReactionMessage(message.deviceSentMessage.message);
+    }
+    if (message.ephemeralMessage?.message) {
+      return this.extractReactionMessage(message.ephemeralMessage.message);
+    }
+    return null;
+  }
+
+  private extractQuotedContext(
+    message: proto.IMessage | null | undefined
+  ): {
+    quotedText: string | null;
+    stanzaId: string | null;
+    isThothMessage: boolean;
+  } | null {
+    if (!message) return null;
+
+    if (message.deviceSentMessage?.message) {
+      return this.extractQuotedContext(message.deviceSentMessage.message);
+    }
+    if (message.ephemeralMessage?.message) {
+      return this.extractQuotedContext(message.ephemeralMessage.message);
+    }
+    if (message.viewOnceMessage?.message) {
+      return this.extractQuotedContext(message.viewOnceMessage.message);
+    }
+    if (message.viewOnceMessageV2?.message) {
+      return this.extractQuotedContext(message.viewOnceMessageV2.message);
+    }
+
+    const contextInfo =
+      message.extendedTextMessage?.contextInfo ??
+      message.imageMessage?.contextInfo ??
+      message.videoMessage?.contextInfo ??
+      message.audioMessage?.contextInfo ??
+      message.documentMessage?.contextInfo;
+
+    if (!contextInfo?.quotedMessage) {
+      return null;
+    }
+
+    const stanzaId = contextInfo.stanzaId ?? null;
+    const quotedText =
+      this.extractMessageText(contextInfo.quotedMessage)?.trim() ?? null;
+    const isThothMessage = Boolean(
+      (stanzaId && this.sentMessageIds.has(stanzaId)) ||
+        (quotedText && quotedText.startsWith('🤖 *Thoth:*'))
+    );
+
+    return {
+      quotedText,
+      stanzaId,
+      isThothMessage,
+    };
   }
 
   /**

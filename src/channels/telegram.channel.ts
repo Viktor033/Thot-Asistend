@@ -86,22 +86,39 @@ export class TelegramChannel implements ChannelAdapter {
 
   public async sendMessage(message: OutgoingMessage): Promise<void> {
     const chunks = this.chunkText(message.text, TELEGRAM_MAX_MESSAGE_LENGTH);
+    const replyMessageId = message.replyToMessageId
+      ? Number(message.replyToMessageId)
+      : undefined;
+    const validReplyId =
+      replyMessageId && Number.isFinite(replyMessageId)
+        ? replyMessageId
+        : undefined;
 
-    for (const chunk of chunks) {
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i]!;
+      const replyParams =
+        i === 0 && validReplyId
+          ? { reply_parameters: { message_id: validReplyId } }
+          : {};
+
       try {
         if (message.parseMode === 'Markdown') {
           await this.bot.api.sendMessage(message.chatId, chunk, {
             parse_mode: 'Markdown',
+            ...replyParams,
           });
         } else if (message.parseMode === 'HTML') {
           await this.bot.api.sendMessage(message.chatId, chunk, {
             parse_mode: 'HTML',
+            ...replyParams,
           });
         } else {
-          await this.bot.api.sendMessage(message.chatId, chunk);
+          await this.bot.api.sendMessage(message.chatId, chunk, {
+            ...replyParams,
+          });
         }
       } catch {
-        // Fallback to plain text if Telegram rejects strict Markdown entities
+        // Fallback to plain text if Telegram rejects strict Markdown entities or reply target
         await this.bot.api.sendMessage(message.chatId, chunk);
       }
     }
@@ -110,9 +127,16 @@ export class TelegramChannel implements ChannelAdapter {
   private async sendVoiceReply(
     chatId: string,
     text: string,
-    scopedUserId: string
+    scopedUserId: string,
+    replyToMessageId?: string
   ): Promise<void> {
     if (!this.voiceService) return;
+
+    const replyId = replyToMessageId ? Number(replyToMessageId) : undefined;
+    const replyParams =
+      replyId && Number.isFinite(replyId)
+        ? { reply_parameters: { message_id: replyId } }
+        : {};
 
     try {
       await this.bot.api.sendChatAction(chatId, 'record_voice').catch(() => {});
@@ -123,6 +147,7 @@ export class TelegramChannel implements ChannelAdapter {
         {
           title: 'Respuesta de Thoth',
           performer: 'Thoth AI',
+          ...replyParams,
         }
       );
       this.logger.info(
@@ -318,6 +343,26 @@ export class TelegramChannel implements ChannelAdapter {
     const msg = ctx.message;
     if (!from || !chat || !msg) return;
 
+    // Extract quoted / selected message context if the user replied to an earlier message
+    const replyTo = msg.reply_to_message;
+    const quotedText =
+      (replyTo && 'text' in replyTo && typeof replyTo.text === 'string'
+        ? replyTo.text
+        : undefined) ??
+      (replyTo && 'caption' in replyTo && typeof replyTo.caption === 'string'
+        ? replyTo.caption
+        : undefined);
+
+    const quotedAuthor = replyTo?.from
+      ? [replyTo.from.first_name, replyTo.from.last_name]
+          .filter(Boolean)
+          .join(' ') || replyTo.from.username || 'usuario'
+      : undefined;
+
+    const finalText = quotedText
+      ? `[Mensaje seleccionado/citado${quotedAuthor ? ` de ${quotedAuthor}` : ''}]: "${quotedText}"\n\n[Pedido del usuario]: ${text}`
+      : text;
+
     const incoming: IncomingMessage = {
       id: String(msg.message_id),
       channel: 'telegram',
@@ -326,10 +371,11 @@ export class TelegramChannel implements ChannelAdapter {
         [from.first_name, from.last_name].filter(Boolean).join(' ') ||
         from.username,
       chatId: String(chat.id),
-      text,
+      text: finalText,
       timestamp: new Date(msg.date * 1000),
       metadata: {
         incomingWasAudio,
+        quotedText: quotedText ?? null,
       },
     };
 
@@ -367,7 +413,12 @@ export class TelegramChannel implements ChannelAdapter {
             userText: text,
           })
         ) {
-          await this.sendVoiceReply(incoming.chatId, replyText, scopedUserId);
+          await this.sendVoiceReply(
+            incoming.chatId,
+            replyText,
+            scopedUserId,
+            incoming.id
+          );
         }
       }
     } catch (err) {

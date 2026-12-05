@@ -4,6 +4,7 @@ import { TelegramChannel } from './channels/telegram.channel.js';
 import { WhatsAppChannel } from './channels/whatsapp.channel.js';
 import {
   env,
+  isGoogleCalendarConfigured,
   isNotionConfigured,
   resolveActiveLLMProvider,
 } from './config/env.js';
@@ -15,6 +16,10 @@ import { GeminiProvider } from './llm/gemini.provider.js';
 import { GroqProvider } from './llm/groq.provider.js';
 import type { LLMProvider } from './llm/llm.interface.js';
 import { ThothDatabase } from './storage/database.js';
+import {
+  createCalendarTools,
+  verifyGoogleCalendarConnection,
+} from './tools/calendar.tool.js';
 import { createMemoryTools } from './tools/memory.tool.js';
 import { createNotionTools } from './tools/notion.tool.js';
 import {
@@ -68,6 +73,7 @@ async function bootstrap(): Promise<void> {
       voiceLanguage: env.VOICE_LANGUAGE,
       ttsProvider: env.TTS_PROVIDER,
       notionEnabled: isNotionConfigured(),
+      googleCalendarEnabled: isGoogleCalendarConfigured(),
     },
     'Starting Thoth AI Agent...'
   );
@@ -122,16 +128,55 @@ async function bootstrap(): Promise<void> {
   toolRegistry.registerMany(createMemoryTools(db));
   toolRegistry.registerMany(createSchedulerTools(schedulerManager, db));
   toolRegistry.registerMany(createVoiceTools(voiceService));
-  toolRegistry.registerMany(
-    createNotionTools({
-      apiKey: env.NOTION_API_KEY,
-      databaseId: env.NOTION_TASKS_DATABASE_ID,
-      titleProperty: env.NOTION_TITLE_PROPERTY,
-      statusProperty: env.NOTION_STATUS_PROPERTY,
-      dueDateProperty: env.NOTION_DUE_DATE_PROPERTY,
-      priorityProperty: env.NOTION_PRIORITY_PROPERTY,
-    })
-  );
+
+  if (isGoogleCalendarConfigured()) {
+    const calendarConfig = {
+      calendarId: env.GOOGLE_CALENDAR_ID,
+      serviceAccountKeyPath: env.GOOGLE_SERVICE_ACCOUNT_KEY_PATH,
+      serviceAccountEmail: env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
+      privateKey: env.GOOGLE_PRIVATE_KEY,
+      clientId: env.GOOGLE_CLIENT_ID,
+      clientSecret: env.GOOGLE_CLIENT_SECRET,
+      refreshToken: env.GOOGLE_REFRESH_TOKEN,
+    };
+
+    toolRegistry.registerMany(createCalendarTools(calendarConfig));
+
+    // Verify live Google Calendar access on startup so sharing/permission issues show immediately
+    void verifyGoogleCalendarConnection(calendarConfig).then((check) => {
+      if (check.ok) {
+        logger.info(
+          {
+            calendarId: check.calendarId,
+            calendarSummary: check.summary,
+          },
+          '✅ Google Calendar connected and verified'
+        );
+      } else {
+        logger.warn(
+          {
+            calendarId: check.calendarId,
+            serviceAccountEmail: check.serviceAccountEmail,
+            err: check.error,
+          },
+          '⚠️ Google Calendar credentials loaded, but calendar access check failed (check calendar sharing permissions)'
+        );
+      }
+    });
+  }
+
+  if (isNotionConfigured()) {
+    toolRegistry.registerMany(
+      createNotionTools({
+        apiKey: env.NOTION_API_KEY,
+        databaseId: env.NOTION_TASKS_DATABASE_ID,
+        titleProperty: env.NOTION_TITLE_PROPERTY,
+        statusProperty: env.NOTION_STATUS_PROPERTY,
+        dueDateProperty: env.NOTION_DUE_DATE_PROPERTY,
+        priorityProperty: env.NOTION_PRIORITY_PROPERTY,
+      })
+    );
+  }
 
   // 5. Initialize Selected LLM Provider ('groq' or 'gemini') & Prompt Builder
   const llmProvider: LLMProvider =
@@ -189,6 +234,9 @@ async function bootstrap(): Promise<void> {
       allowedJids: env.WHATSAPP_ALLOWED_JIDS,
       logger,
       voiceService,
+      triggerMode: env.WHATSAPP_TRIGGER_MODE,
+      triggerPrefixes: env.WHATSAPP_TRIGGER_PREFIXES,
+      triggerEmoji: env.WHATSAPP_TRIGGER_EMOJI,
       onClearSession: (chatId) => orchestrator.clearSession('whatsapp', chatId),
     });
 
