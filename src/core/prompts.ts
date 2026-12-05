@@ -8,25 +8,32 @@ Be concise, accurate, and helpful.`;
 
 export class PromptBuilder {
   private cachedBasePrompt: string | null = null;
+  private cachedMtimeMs = 0;
 
   constructor(private readonly systemPromptPath: string) {}
 
   /**
-   * Loads the externalized base prompt from disk (`prompts/system.md`).
+   * Loads the externalized base prompt from disk (`prompts/system.md`),
+   * automatically reloading if the file was modified on disk.
    */
   public loadBasePrompt(forceReload = false): string {
-    if (this.cachedBasePrompt && !forceReload) {
-      return this.cachedBasePrompt;
-    }
-
     const resolvedPath = path.resolve(process.cwd(), this.systemPromptPath);
     try {
       if (fs.existsSync(resolvedPath)) {
+        const mtimeMs = fs.statSync(resolvedPath).mtimeMs;
+        if (!forceReload && this.cachedBasePrompt && mtimeMs === this.cachedMtimeMs) {
+          return this.cachedBasePrompt;
+        }
         this.cachedBasePrompt = fs.readFileSync(resolvedPath, 'utf-8').trim();
+        this.cachedMtimeMs = mtimeMs;
         return this.cachedBasePrompt;
       }
     } catch {
       // Fallback to built-in prompt if file read fails
+    }
+
+    if (this.cachedBasePrompt && !forceReload) {
+      return this.cachedBasePrompt;
     }
 
     this.cachedBasePrompt = DEFAULT_FALLBACK_PROMPT;
