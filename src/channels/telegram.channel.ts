@@ -2,7 +2,11 @@ import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import type { Logger } from 'pino';
 import {
   findClinicServiceById,
+  formatClinicHoursMessage,
+  formatClinicInsurancePricingMessage,
+  formatClinicLocationMessage,
   KINESIOLOGY_SERVICES,
+  type ClinicInfoConfig,
 } from '../config/clinic.services.js';
 import type { ClinicBookingService } from '../core/clinic-booking.service.js';
 import type { DailyAgendaService } from '../core/daily-agenda.service.js';
@@ -29,6 +33,7 @@ export interface TelegramChannelOptions {
   patientReminderService?: PatientReminderService;
   clinicBookingService?: ClinicBookingService;
   dailyAgendaService?: DailyAgendaService;
+  clinicInfo?: ClinicInfoConfig;
   onClearSession?: (chatId: string) => number;
 }
 
@@ -46,6 +51,7 @@ export class TelegramChannel implements ChannelAdapter {
   private readonly patientReminderService?: PatientReminderService;
   private readonly clinicBookingService?: ClinicBookingService;
   private readonly dailyAgendaService?: DailyAgendaService;
+  private readonly clinicInfo?: ClinicInfoConfig;
   private readonly onClearSession?: (chatId: string) => number;
   private messageHandler: IncomingMessageHandler | null = null;
   private isRunning = false;
@@ -64,6 +70,7 @@ export class TelegramChannel implements ChannelAdapter {
     this.patientReminderService = options.patientReminderService;
     this.clinicBookingService = options.clinicBookingService;
     this.dailyAgendaService = options.dailyAgendaService;
+    this.clinicInfo = options.clinicInfo;
     this.onClearSession = options.onClearSession;
 
     this.registerMiddlewaresAndHandlers();
@@ -270,6 +277,11 @@ export class TelegramChannel implements ChannelAdapter {
       await this.sendClinicServicesMenu(ctx);
     });
 
+    // 3b. Built-in /info command (interactive clinic info menu)
+    this.bot.command('info', async (ctx) => {
+      await this.sendClinicInfoMenu(ctx);
+    });
+
     // 4. Built-in /start command
     this.bot.command('start', async (ctx) => {
       const name = ctx.from?.first_name || 'there';
@@ -278,6 +290,7 @@ export class TelegramChannel implements ChannelAdapter {
           `Comandos rápidos:\n` +
           `• /hoy — Ver resumen de tu agenda de hoy\n` +
           `• /servicios — Ver menú interactivo de consultas y turnos\n` +
+          `• /info — Ver ubicación, obras sociales y horarios del consultorio\n` +
           `• /ficha [nombre] — Ver fichas clínicas y sesiones de pacientes\n` +
           `• /voice — Configurar idioma y voz\n` +
           `• /clear — Limpiar historial del chat\n` +
@@ -608,7 +621,28 @@ export class TelegramChannel implements ChannelAdapter {
     for (const service of KINESIOLOGY_SERVICES) {
       kb.text(`${service.emoji} ${service.shortLabel}`, `clinic:svc:${service.id}`).row();
     }
+    kb.text('ℹ️ Info del consultorio (Dirección, Obras Sociales, Horarios)', 'clinic:info');
     return kb;
+  }
+
+  private async sendClinicInfoMenu(ctx: Context): Promise<void> {
+    const clinicName = this.clinicInfo?.name ?? 'Consultorio Kinesiológico';
+    const kb = new InlineKeyboard()
+      .text('📍 Dirección y Mapa', 'clinic:info:location')
+      .row()
+      .text('💳 Obras Sociales y Aranceles', 'clinic:info:insurance')
+      .row()
+      .text('🕒 Horarios de Atención', 'clinic:info:hours')
+      .row()
+      .text('🏥 Ver Servicios y Turnos', 'clinic:list');
+
+    await ctx.reply(
+      `ℹ️ *Información Útil — ${clinicName}*\n\nSeleccioná qué querés consultar:`,
+      {
+        parse_mode: 'Markdown',
+        reply_markup: kb,
+      }
+    );
   }
 
   private async sendClinicServicesMenu(
@@ -638,6 +672,55 @@ export class TelegramChannel implements ChannelAdapter {
     if (data === 'clinic:list') {
       this.pendingPatientBookings.delete(chatId);
       await this.sendClinicServicesMenu(ctx);
+      return;
+    }
+
+    if (data === 'clinic:info') {
+      this.pendingPatientBookings.delete(chatId);
+      await this.sendClinicInfoMenu(ctx);
+      return;
+    }
+
+    if (data.startsWith('clinic:info:')) {
+      if (!this.clinicInfo) return;
+      const section = data.slice('clinic:info:'.length);
+      const kb = new InlineKeyboard();
+
+      if (section === 'location') {
+        if (this.clinicInfo.mapsUrl && /^https?:\/\//i.test(this.clinicInfo.mapsUrl)) {
+          kb.url('🗺️ Abrir en Google Maps', this.clinicInfo.mapsUrl).row();
+        }
+        kb.text('⬅️ Volver a Info', 'clinic:info')
+          .text('🏥 Servicios', 'clinic:list');
+
+        await ctx.reply(formatClinicLocationMessage(this.clinicInfo), {
+          parse_mode: 'Markdown',
+          reply_markup: kb,
+        });
+        return;
+      }
+
+      if (section === 'insurance') {
+        kb.text('⬅️ Volver a Info', 'clinic:info')
+          .text('🏥 Pedir Turno', 'clinic:list');
+
+        await ctx.reply(formatClinicInsurancePricingMessage(this.clinicInfo), {
+          parse_mode: 'Markdown',
+          reply_markup: kb,
+        });
+        return;
+      }
+
+      if (section === 'hours') {
+        kb.text('⬅️ Volver a Info', 'clinic:info')
+          .text('📅 Ver Turnos', 'clinic:list');
+
+        await ctx.reply(formatClinicHoursMessage(this.clinicInfo), {
+          parse_mode: 'Markdown',
+          reply_markup: kb,
+        });
+        return;
+      }
       return;
     }
 
@@ -957,6 +1040,12 @@ export class TelegramChannel implements ChannelAdapter {
     if (text === '/servicios' || text === '/turnos') {
       this.pendingPatientBookings.delete(chatId);
       await this.sendClinicServicesMenu(ctx);
+      return;
+    }
+
+    if (text === '/info') {
+      this.pendingPatientBookings.delete(chatId);
+      await this.sendClinicInfoMenu(ctx);
       return;
     }
 

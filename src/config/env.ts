@@ -151,6 +151,27 @@ const envSchema = z
     // Automated Daily Morning Agenda Summary (Telegram)
     ENABLE_DAILY_AGENDA: booleanFlag(true),
     DAILY_AGENDA_CRON: z.string().min(1).default('0 8 * * *'),
+
+    // Clinic Public Info Menu (Location, Health Insurance, Pricing, Hours)
+    CLINIC_NAME: z.string().min(1).default('Consultorio Kinesiológico'),
+    CLINIC_ADDRESS: z
+      .string()
+      .min(1)
+      .default('Configurá CLINIC_ADDRESS en tu archivo .env'),
+    CLINIC_MAPS_URL: z.string().optional().default(''),
+    CLINIC_INSURANCES: z
+      .string()
+      .min(1)
+      .default('OSDE, Swiss Medical, Galeno, IOSCOR y atención Particular'),
+    CLINIC_PRICING_INFO: z
+      .string()
+      .min(1)
+      .default('Efectivo, transferencia y Mercado Pago. Consultá aranceles vigentes.'),
+    CLINIC_HOURS_TEXT: z
+      .string()
+      .min(1)
+      .default('Lunes a Viernes de 09:00 a 19:00 hs'),
+    CLINIC_CONTACT_PHONE: z.string().optional().default(''),
   })
   .superRefine((data, ctx) => {
     const resolvedProvider =

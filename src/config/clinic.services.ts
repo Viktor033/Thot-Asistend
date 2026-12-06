@@ -132,3 +132,61 @@ export function formatClinicServicesList(): string {
   );
   return ['🏥 *Servicios del Consultorio Kinesiológico*', '', ...lines].join('\n');
 }
+
+export interface ClinicInfoConfig {
+  name: string;
+  address: string;
+  mapsUrl?: string;
+  insurances: string;
+  pricingInfo: string;
+  hoursText: string;
+  contactPhone?: string;
+}
+
+export function formatClinicLocationMessage(info: ClinicInfoConfig): string {
+  return [
+    `📍 *Ubicación — ${info.name}*`,
+    '',
+    `• *Dirección:* ${info.address}`,
+    info.contactPhone ? `• *Teléfono / WhatsApp:* ${info.contactPhone}` : null,
+    info.mapsUrl ? `• *Google Maps:* ${info.mapsUrl}` : null,
+  ]
+    .filter((l): l is string => l !== null)
+    .join('\n');
+}
+
+export function formatClinicInsurancePricingMessage(
+  info: ClinicInfoConfig
+): string {
+  return [
+    `💳 *Obras Sociales y Aranceles — ${info.name}*`,
+    '',
+    `• *Obras sociales / cobertura:* ${info.insurances}`,
+    `• *Aranceles y medios de pago:* ${info.pricingInfo}`,
+  ].join('\n');
+}
+
+export function formatClinicHoursMessage(info: ClinicInfoConfig): string {
+  return [
+    `🕒 *Horarios de Atención — ${info.name}*`,
+    '',
+    `• ${info.hoursText}`,
+    '',
+    '_Podés ver horarios libres reales y reservar tu turno desde /servicios._',
+  ].join('\n');
+}
+
+export function formatClinicFullInfoMessage(info: ClinicInfoConfig): string {
+  return [
+    `ℹ️ *${info.name}*`,
+    '',
+    `📍 *Dirección:* ${info.address}`,
+    info.mapsUrl ? `🗺️ *Mapa:* ${info.mapsUrl}` : null,
+    `🕒 *Horarios:* ${info.hoursText}`,
+    `💳 *Obras sociales:* ${info.insurances}`,
+    `💵 *Pagos / Aranceles:* ${info.pricingInfo}`,
+    info.contactPhone ? `📞 *Contacto:* ${info.contactPhone}` : null,
+  ]
+    .filter((l): l is string => l !== null)
+    .join('\n');
+}

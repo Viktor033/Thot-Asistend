@@ -13,7 +13,11 @@ import makeWASocket, {
 } from '@whiskeysockets/baileys';
 import pino, { type Logger } from 'pino';
 import qrcode from 'qrcode-terminal';
-import { formatClinicServicesList } from '../config/clinic.services.js';
+import {
+  formatClinicFullInfoMessage,
+  formatClinicServicesList,
+  type ClinicInfoConfig,
+} from '../config/clinic.services.js';
 import { AgentOrchestrator } from '../core/orchestrator.js';
 import type {
   IncomingMessage,
@@ -32,6 +36,7 @@ export interface WhatsAppChannelOptions {
   allowedJids: string[];
   logger: Logger;
   voiceService?: VoiceService;
+  clinicInfo?: ClinicInfoConfig;
   triggerMode?: WhatsAppTriggerMode;
   triggerPrefixes?: string[];
   triggerEmoji?: string;
@@ -51,6 +56,7 @@ export class WhatsAppChannel implements ChannelAdapter {
   private readonly allowedPhones: Set<string>;
   private readonly logger: Logger;
   private readonly voiceService?: VoiceService;
+  private readonly clinicInfo?: ClinicInfoConfig;
   private readonly onClearSession?: (chatId: string) => number;
   private triggerMode: WhatsAppTriggerMode;
   private readonly triggerPrefixes: string[];
@@ -73,6 +79,7 @@ export class WhatsAppChannel implements ChannelAdapter {
     this.authDir = path.resolve(process.cwd(), options.authDir);
     this.logger = options.logger;
     this.voiceService = options.voiceService;
+    this.clinicInfo = options.clinicInfo;
     this.onClearSession = options.onClearSession;
     this.triggerMode = options.triggerMode ?? 'selected';
     this.triggerPrefixes = (
@@ -548,6 +555,7 @@ export class WhatsAppChannel implements ChannelAdapter {
       rawTextForTriggerCheck.startsWith('/voice ') ||
       rawTextForTriggerCheck === '/servicios' ||
       rawTextForTriggerCheck === '/turnos' ||
+      rawTextForTriggerCheck === '/info' ||
       rawTextForTriggerCheck === '/id' ||
       rawTextForTriggerCheck === '/clear';
     const prefixMatchOnRaw = this.matchTriggerPrefix(rawTextForTriggerCheck);
@@ -659,6 +667,19 @@ export class WhatsAppChannel implements ChannelAdapter {
           channel: 'whatsapp',
           chatId: remoteJid,
           text: formatClinicServicesList(),
+        },
+        msg
+      );
+      return;
+    }
+
+    if (rawTextForTriggerCheck === '/info' && this.clinicInfo) {
+      if (key.id) this.processedMessageIds.set(key.id, Date.now());
+      await this.sendMessage(
+        {
+          channel: 'whatsapp',
+          chatId: remoteJid,
+          text: formatClinicFullInfoMessage(this.clinicInfo),
         },
         msg
       );

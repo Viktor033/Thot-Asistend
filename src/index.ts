@@ -272,6 +272,16 @@ async function bootstrap(): Promise<void> {
     maxToolIterations: env.MAX_TOOL_ITERATIONS,
   });
 
+  const clinicInfo = {
+    name: env.CLINIC_NAME,
+    address: env.CLINIC_ADDRESS,
+    mapsUrl: env.CLINIC_MAPS_URL || undefined,
+    insurances: env.CLINIC_INSURANCES,
+    pricingInfo: env.CLINIC_PRICING_INFO,
+    hoursText: env.CLINIC_HOURS_TEXT,
+    contactPhone: env.CLINIC_CONTACT_PHONE || undefined,
+  };
+
   // 6. Initialize Enabled Messaging Channels
   if (env.ENABLE_TELEGRAM) {
     const telegramChannel = new TelegramChannel({
@@ -283,6 +293,7 @@ async function bootstrap(): Promise<void> {
       patientReminderService,
       clinicBookingService,
       dailyAgendaService,
+      clinicInfo,
       onClearSession: (chatId) => orchestrator.clearSession('telegram', chatId),
     });
 
@@ -299,6 +310,7 @@ async function bootstrap(): Promise<void> {
       allowedJids: env.WHATSAPP_ALLOWED_JIDS,
       logger,
       voiceService,
+      clinicInfo,
       triggerMode: env.WHATSAPP_TRIGGER_MODE,
       triggerPrefixes: env.WHATSAPP_TRIGGER_PREFIXES,
       triggerEmoji: env.WHATSAPP_TRIGGER_EMOJI,
