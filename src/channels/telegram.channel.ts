@@ -1,12 +1,17 @@
 import { Bot, InlineKeyboard, InputFile, type Context } from 'grammy';
 import type { Logger } from 'pino';
 import {
+  CLINIC_SERVICE_CATEGORIES,
+  findClinicCategoryById,
   findClinicServiceById,
   formatClinicHoursMessage,
   formatClinicInsurancePricingMessage,
   formatClinicLocationMessage,
+  getCategoryMetaForService,
+  getClinicServicesByCategory,
   KINESIOLOGY_SERVICES,
   type ClinicInfoConfig,
+  type ClinicService,
 } from '../config/clinic.services.js';
 import type { ClinicBookingService } from '../core/clinic-booking.service.js';
 import type { DailyAgendaService } from '../core/daily-agenda.service.js';
@@ -616,12 +621,34 @@ export class TelegramChannel implements ChannelAdapter {
     }
   }
 
-  private buildClinicServicesKeyboard(): InlineKeyboard {
+  private buildClinicCategoriesKeyboard(): InlineKeyboard {
     const kb = new InlineKeyboard();
-    for (const service of KINESIOLOGY_SERVICES) {
+    for (const cat of CLINIC_SERVICE_CATEGORIES) {
+      const count = getClinicServicesByCategory(cat.category).length;
+      kb.text(`${cat.emoji} ${cat.label} (${count})`, `clinic:cat:${cat.id}`).row();
+    }
+    kb.text(
+      `📋 Ver todos los tratamientos (${KINESIOLOGY_SERVICES.length})`,
+      'clinic:all'
+    ).row();
+    kb.text(
+      'ℹ️ Info del consultorio (Dirección, Obras Sociales, Horarios)',
+      'clinic:info'
+    );
+    return kb;
+  }
+
+  private buildClinicServicesKeyboard(
+    services: ClinicService[] = KINESIOLOGY_SERVICES
+  ): InlineKeyboard {
+    const kb = new InlineKeyboard();
+    for (const service of services) {
       kb.text(`${service.emoji} ${service.shortLabel}`, `clinic:svc:${service.id}`).row();
     }
-    kb.text('ℹ️ Info del consultorio (Dirección, Obras Sociales, Horarios)', 'clinic:info');
+    kb.text('⬅️ Volver a categorías', 'clinic:list').text(
+      'ℹ️ Info',
+      'clinic:info'
+    );
     return kb;
   }
 
@@ -651,11 +678,11 @@ export class TelegramChannel implements ChannelAdapter {
   ): Promise<void> {
     const text =
       introText ??
-      '🏥 *Consultorio Kinesiológico — Tipos de Consulta y Tratamientos*\n\nSeleccioná una opción para ver detalles o solicitar un turno:';
+      `🏥 *Consultorio Kinesiológico — Especialidades y Tratamientos*\n\nElegí una *categoría* para ver los ${KINESIOLOGY_SERVICES.length} tratamientos disponibles o pedir turno:`;
 
     await ctx.reply(text, {
       parse_mode: 'Markdown',
-      reply_markup: this.buildClinicServicesKeyboard(),
+      reply_markup: this.buildClinicCategoriesKeyboard(),
     });
   }
 
@@ -672,6 +699,35 @@ export class TelegramChannel implements ChannelAdapter {
     if (data === 'clinic:list') {
       this.pendingPatientBookings.delete(chatId);
       await this.sendClinicServicesMenu(ctx);
+      return;
+    }
+
+    if (data === 'clinic:all') {
+      this.pendingPatientBookings.delete(chatId);
+      await ctx.reply(
+        `📋 *Todos los Tratamientos (${KINESIOLOGY_SERVICES.length})*\n\nSeleccioná una opción para ver detalles o pedir turno:`,
+        {
+          parse_mode: 'Markdown',
+          reply_markup: this.buildClinicServicesKeyboard(KINESIOLOGY_SERVICES),
+        }
+      );
+      return;
+    }
+
+    if (data.startsWith('clinic:cat:')) {
+      this.pendingPatientBookings.delete(chatId);
+      const catId = data.slice('clinic:cat:'.length);
+      const cat = findClinicCategoryById(catId);
+      if (!cat) return;
+
+      const services = getClinicServicesByCategory(cat.category);
+      await ctx.reply(
+        `${cat.emoji} *${cat.label}*\n\nSeleccioná un tratamiento para ver detalles o pedir turno:`,
+        {
+          parse_mode: 'Markdown',
+          reply_markup: this.buildClinicServicesKeyboard(services),
+        }
+      );
       return;
     }
 
@@ -733,10 +789,19 @@ export class TelegramChannel implements ChannelAdapter {
         ? '📅 Ver horarios disponibles'
         : '📅 Solicitar turno';
 
+      const catMeta = getCategoryMetaForService(service);
       const kb = new InlineKeyboard()
         .text(bookLabel, `clinic:book:${service.id}`)
-        .row()
-        .text('⬅️ Ver todos los servicios', 'clinic:list');
+        .row();
+
+      if (catMeta) {
+        kb.text(`⬅️ ${catMeta.label}`, `clinic:cat:${catMeta.id}`).text(
+          '📂 Categorías',
+          'clinic:list'
+        );
+      } else {
+        kb.text('⬅️ Ver categorías', 'clinic:list');
+      }
 
       const detail = [
         `${service.emoji} *${service.name}*`,
