@@ -4,6 +4,8 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import type {
   AppointmentResponseStatus,
   ChannelType,
+  ClinicalRecord,
+  ClinicalSessionRecord,
   ConversationMessage,
   MemoryRecord,
   PatientRecord,
@@ -87,6 +89,39 @@ interface RawSentAppointmentReminderRow {
   response_status: AppointmentResponseStatus | null;
   responded_at: string | null;
   sent_at: string;
+}
+
+interface RawClinicalRecordRow {
+  id: number;
+  patient_key: string;
+  patient_name: string;
+  diagnosis: string | null;
+  affected_area: string | null;
+  insurance: string | null;
+  sessions_completed: number;
+  sessions_total: number | null;
+  general_notes: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawClinicalSessionRow {
+  id: number;
+  record_id: number;
+  session_number: number | null;
+  treatment: string | null;
+  evolution_notes: string;
+  pain_level: number | null;
+  session_date: string;
+}
+
+function normalizePatientKey(name: string): string {
+  return name
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export class ThothDatabase {
@@ -193,6 +228,36 @@ export class ThothDatabase {
         responded_at TEXT,
         sent_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
+
+      CREATE TABLE IF NOT EXISTS clinical_records (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        patient_key TEXT NOT NULL UNIQUE,
+        patient_name TEXT NOT NULL,
+        diagnosis TEXT,
+        affected_area TEXT,
+        insurance TEXT,
+        sessions_completed INTEGER NOT NULL DEFAULT 0,
+        sessions_total INTEGER,
+        general_notes TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_clinical_records_patient_key
+        ON clinical_records(patient_key);
+
+      CREATE TABLE IF NOT EXISTS clinical_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        record_id INTEGER NOT NULL REFERENCES clinical_records(id) ON DELETE CASCADE,
+        session_number INTEGER,
+        treatment TEXT,
+        evolution_notes TEXT NOT NULL,
+        pain_level INTEGER,
+        session_date TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_clinical_sessions_record_id
+        ON clinical_sessions(record_id, id DESC);
     `);
 
     // Safe forward-compatible migrations for existing SQLite databases
@@ -771,6 +836,239 @@ export class ThothDatabase {
       active: row.active === 1,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
+    };
+  }
+
+  // ==========================================================================
+  // CLINICAL RECORDS & SESSION EVOLUTION TRACKING
+  // ==========================================================================
+
+  public upsertClinicalRecord(params: {
+    patientName: string;
+    diagnosis?: string;
+    affectedArea?: string;
+    insurance?: string;
+    sessionsCompleted?: number;
+    sessionsTotal?: number;
+    generalNotes?: string;
+  }): ClinicalRecord {
+    const cleanName = params.patientName.trim();
+    const patientKey = normalizePatientKey(cleanName);
+    const existing = this.getClinicalRecordByKey(patientKey);
+
+    const nextDiagnosis =
+      params.diagnosis !== undefined
+        ? params.diagnosis.trim() || null
+        : (existing?.diagnosis ?? null);
+    const nextArea =
+      params.affectedArea !== undefined
+        ? params.affectedArea.trim() || null
+        : (existing?.affectedArea ?? null);
+    const nextInsurance =
+      params.insurance !== undefined
+        ? params.insurance.trim() || null
+        : (existing?.insurance ?? null);
+    const nextCompleted =
+      params.sessionsCompleted !== undefined
+        ? Math.max(0, Math.floor(params.sessionsCompleted))
+        : (existing?.sessionsCompleted ?? 0);
+    const nextTotal =
+      params.sessionsTotal !== undefined
+        ? Math.max(1, Math.floor(params.sessionsTotal))
+        : (existing?.sessionsTotal ?? null);
+    const nextNotes =
+      params.generalNotes !== undefined
+        ? params.generalNotes.trim() || null
+        : (existing?.generalNotes ?? null);
+
+    this.db
+      .prepare(
+        `
+      INSERT INTO clinical_records (
+        patient_key, patient_name, diagnosis, affected_area, insurance,
+        sessions_completed, sessions_total, general_notes, created_at, updated_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+      ON CONFLICT(patient_key) DO UPDATE SET
+        patient_name = excluded.patient_name,
+        diagnosis = excluded.diagnosis,
+        affected_area = excluded.affected_area,
+        insurance = excluded.insurance,
+        sessions_completed = excluded.sessions_completed,
+        sessions_total = excluded.sessions_total,
+        general_notes = excluded.general_notes,
+        updated_at = datetime('now')
+    `
+      )
+      .run(
+        patientKey,
+        cleanName,
+        nextDiagnosis,
+        nextArea,
+        nextInsurance,
+        nextCompleted,
+        nextTotal,
+        nextNotes
+      );
+
+    return this.getClinicalRecordByKey(patientKey)!;
+  }
+
+  public getClinicalRecordByKey(patientKey: string): ClinicalRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM clinical_records WHERE patient_key = ?`)
+      .get(patientKey) as unknown as RawClinicalRecordRow | undefined;
+
+    return row ? this.mapClinicalRecordRow(row) : null;
+  }
+
+  public findClinicalRecords(query?: string, limit = 25): ClinicalRecord[] {
+    if (!query || !query.trim()) {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM clinical_records ORDER BY updated_at DESC, id DESC LIMIT ?`
+        )
+        .all(limit) as unknown as RawClinicalRecordRow[];
+      return rows.map((r) => this.mapClinicalRecordRow(r));
+    }
+
+    const normalized = normalizePatientKey(query);
+    const exact = this.getClinicalRecordByKey(normalized);
+    if (exact) {
+      return [exact];
+    }
+
+    const pattern = `%${normalized}%`;
+    const rawPattern = `%${query.trim()}%`;
+    const rows = this.db
+      .prepare(
+        `
+      SELECT * FROM clinical_records
+      WHERE patient_key LIKE ? OR patient_name LIKE ? OR COALESCE(diagnosis, '') LIKE ? OR COALESCE(affected_area, '') LIKE ?
+      ORDER BY updated_at DESC, id DESC
+      LIMIT ?
+    `
+      )
+      .all(pattern, rawPattern, rawPattern, rawPattern, limit) as unknown as RawClinicalRecordRow[];
+
+    return rows.map((r) => this.mapClinicalRecordRow(r));
+  }
+
+  public logClinicalSession(params: {
+    patientName: string;
+    evolutionNotes: string;
+    treatment?: string;
+    painLevel?: number;
+    incrementSessionCount?: boolean;
+    sessionsTotal?: number;
+    diagnosis?: string;
+    affectedArea?: string;
+    insurance?: string;
+  }): { record: ClinicalRecord; session: ClinicalSessionRecord } {
+    // Match existing record by partial/exact key if unique, otherwise upsert by patientName
+    const matches = this.findClinicalRecords(params.patientName, 5);
+    const targetName =
+      matches.length === 1 ? matches[0]!.patientName : params.patientName.trim();
+
+    let record = this.upsertClinicalRecord({
+      patientName: targetName,
+      diagnosis: params.diagnosis,
+      affectedArea: params.affectedArea,
+      insurance: params.insurance,
+      sessionsTotal: params.sessionsTotal,
+    });
+
+    const shouldIncrement = params.incrementSessionCount !== false;
+    const nextSessionNumber = shouldIncrement
+      ? record.sessionsCompleted + 1
+      : record.sessionsCompleted || 1;
+
+    if (shouldIncrement) {
+      record = this.upsertClinicalRecord({
+        patientName: record.patientName,
+        sessionsCompleted: nextSessionNumber,
+      });
+    }
+
+    const clampedPain =
+      params.painLevel !== undefined
+        ? Math.max(0, Math.min(10, Math.round(params.painLevel)))
+        : null;
+
+    const info = this.db
+      .prepare(
+        `
+      INSERT INTO clinical_sessions (
+        record_id, session_number, treatment, evolution_notes, pain_level, session_date
+      )
+      VALUES (?, ?, ?, ?, ?, datetime('now'))
+    `
+      )
+      .run(
+        record.id,
+        nextSessionNumber,
+        params.treatment?.trim() || null,
+        params.evolutionNotes.trim(),
+        clampedPain
+      );
+
+    const sessionRow = this.db
+      .prepare(`SELECT * FROM clinical_sessions WHERE id = ?`)
+      .get(Number(info.lastInsertRowid)) as unknown as RawClinicalSessionRow;
+
+    return {
+      record,
+      session: this.mapClinicalSessionRow(sessionRow),
+    };
+  }
+
+  public getClinicalSessions(
+    recordId: number,
+    limit = 10
+  ): ClinicalSessionRecord[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM clinical_sessions WHERE record_id = ? ORDER BY id DESC LIMIT ?`
+      )
+      .all(recordId, limit) as unknown as RawClinicalSessionRow[];
+
+    return rows.map((r) => this.mapClinicalSessionRow(r));
+  }
+
+  private mapClinicalRecordRow(row: RawClinicalRecordRow): ClinicalRecord {
+    return {
+      id: Number(row.id),
+      patientKey: row.patient_key,
+      patientName: row.patient_name,
+      diagnosis: row.diagnosis,
+      affectedArea: row.affected_area,
+      insurance: row.insurance,
+      sessionsCompleted: Number(row.sessions_completed),
+      sessionsTotal:
+        row.sessions_total !== null && row.sessions_total !== undefined
+          ? Number(row.sessions_total)
+          : null,
+      generalNotes: row.general_notes,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  private mapClinicalSessionRow(row: RawClinicalSessionRow): ClinicalSessionRecord {
+    return {
+      id: Number(row.id),
+      recordId: Number(row.record_id),
+      sessionNumber:
+        row.session_number !== null && row.session_number !== undefined
+          ? Number(row.session_number)
+          : null,
+      treatment: row.treatment,
+      evolutionNotes: row.evolution_notes,
+      painLevel:
+        row.pain_level !== null && row.pain_level !== undefined
+          ? Number(row.pain_level)
+          : null,
+      sessionDate: row.session_date,
     };
   }
 

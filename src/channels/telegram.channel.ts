@@ -5,6 +5,7 @@ import {
   KINESIOLOGY_SERVICES,
 } from '../config/clinic.services.js';
 import type { ClinicBookingService } from '../core/clinic-booking.service.js';
+import type { DailyAgendaService } from '../core/daily-agenda.service.js';
 import { AgentOrchestrator } from '../core/orchestrator.js';
 import type { PatientReminderService } from '../core/patient-reminder.service.js';
 import type {
@@ -13,6 +14,7 @@ import type {
 } from '../core/types.js';
 import type { VoiceService } from '../core/voice.service.js';
 import type { ThothDatabase } from '../storage/database.js';
+import { formatClinicalRecordSummary } from '../tools/clinical-record.tool.js';
 import type {
   ChannelAdapter,
   IncomingMessageHandler,
@@ -26,6 +28,7 @@ export interface TelegramChannelOptions {
   voiceService?: VoiceService;
   patientReminderService?: PatientReminderService;
   clinicBookingService?: ClinicBookingService;
+  dailyAgendaService?: DailyAgendaService;
   onClearSession?: (chatId: string) => number;
 }
 
@@ -42,6 +45,7 @@ export class TelegramChannel implements ChannelAdapter {
   private readonly voiceService?: VoiceService;
   private readonly patientReminderService?: PatientReminderService;
   private readonly clinicBookingService?: ClinicBookingService;
+  private readonly dailyAgendaService?: DailyAgendaService;
   private readonly onClearSession?: (chatId: string) => number;
   private messageHandler: IncomingMessageHandler | null = null;
   private isRunning = false;
@@ -59,6 +63,7 @@ export class TelegramChannel implements ChannelAdapter {
     this.voiceService = options.voiceService;
     this.patientReminderService = options.patientReminderService;
     this.clinicBookingService = options.clinicBookingService;
+    this.dailyAgendaService = options.dailyAgendaService;
     this.onClearSession = options.onClearSession;
 
     this.registerMiddlewaresAndHandlers();
@@ -271,12 +276,98 @@ export class TelegramChannel implements ChannelAdapter {
       await ctx.reply(
         `👋 ¡Hola ${name}! Soy *Thoth*, tu asistente del consultorio kinesiológico.\n\n` +
           `Comandos rápidos:\n` +
-          `• /servicios — Ver menú interactivo de consultas y tratamientos\n` +
+          `• /hoy — Ver resumen de tu agenda de hoy\n` +
+          `• /servicios — Ver menú interactivo de consultas y turnos\n` +
+          `• /ficha [nombre] — Ver fichas clínicas y sesiones de pacientes\n` +
           `• /voice — Configurar idioma y voz\n` +
           `• /clear — Limpiar historial del chat\n` +
           `• /id — Ver tu User ID y Chat ID`,
         { parse_mode: 'Markdown' }
       );
+    });
+
+    // 4a. Built-in /hoy & /agenda command (instant daily agenda summary, zero LLM tokens)
+    this.bot.command(['hoy', 'agenda'], async (ctx) => {
+      const chatId = String(ctx.chat.id);
+      if (!this.dailyAgendaService) {
+        await ctx.reply('⚠️ Google Calendar no está configurado para mostrar la agenda de hoy.');
+        return;
+      }
+      await ctx.replyWithChatAction('typing').catch(() => {});
+      try {
+        const summary = await this.dailyAgendaService.buildTodayAgendaMessage();
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId,
+          text: summary,
+          parseMode: 'Markdown',
+        });
+      } catch (err) {
+        await ctx.reply(
+          `⚠️ Error al consultar la agenda de hoy: ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    });
+
+    // 4b. Built-in /ficha command (admin-only instant clinical record lookup)
+    this.bot.command(['ficha', 'fichas'], async (ctx) => {
+      const chatId = String(ctx.chat.id);
+      if (!this.db) {
+        await ctx.reply('⚠️ Base de datos no disponible.');
+        return;
+      }
+
+      const query = (ctx.match ?? '').trim();
+      const records = this.db.findClinicalRecords(query || undefined, 25);
+
+      if (records.length === 0) {
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId,
+          text: query
+            ? `📋 No encontré ninguna ficha clínica para *"${query}"*.`
+            : '📋 Todavía no hay fichas clínicas registradas. Podés dictarme por audio o texto: _"Anotá en la ficha de Juan: sesión 1 de 10, dolor de rodilla, hicimos movilidad"_.',
+          parseMode: 'Markdown',
+        });
+        return;
+      }
+
+      if (records.length === 1 && query) {
+        const record = records[0]!;
+        const sessions = this.db.getClinicalSessions(record.id, 5);
+        await this.sendMessage({
+          channel: 'telegram',
+          chatId,
+          text: formatClinicalRecordSummary(record, sessions),
+          parseMode: 'Markdown',
+        });
+        return;
+      }
+
+      const lines = records.map((r) => {
+        const count = r.sessionsTotal
+          ? `${r.sessionsCompleted}/${r.sessionsTotal}`
+          : `${r.sessionsCompleted}`;
+        const areaOrDiag = r.diagnosis || r.affectedArea || 'Sin diagnóstico';
+        const warn =
+          r.sessionsTotal && r.sessionsTotal - r.sessionsCompleted <= 1
+            ? ' ⚠️'
+            : '';
+        return `• *${r.patientName}* — ${areaOrDiag} (${count})${warn}`;
+      });
+
+      await this.sendMessage({
+        channel: 'telegram',
+        chatId,
+        text: [
+          '📋 *Fichas Clínicas Activas*',
+          '',
+          ...lines,
+          '',
+          '_Usá `/ficha Nombre` para ver el historial completo._',
+        ].join('\n'),
+        parseMode: 'Markdown',
+      });
     });
 
     // 3. Built-in /id command

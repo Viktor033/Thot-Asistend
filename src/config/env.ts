@@ -147,6 +147,10 @@ const envSchema = z
     CLINIC_SLOT_STEP_MINUTES: z.coerce.number().int().min(15).max(120).default(60),
     CLINIC_BOOKING_DAYS_AHEAD: z.coerce.number().int().min(1).max(14).default(7),
     CLINIC_MIN_LEAD_HOURS: z.coerce.number().min(0).max(48).default(2),
+
+    // Automated Daily Morning Agenda Summary (Telegram)
+    ENABLE_DAILY_AGENDA: booleanFlag(true),
+    DAILY_AGENDA_CRON: z.string().min(1).default('0 8 * * *'),
   })
   .superRefine((data, ctx) => {
     const resolvedProvider =

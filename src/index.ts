@@ -9,6 +9,7 @@ import {
   resolveActiveLLMProvider,
 } from './config/env.js';
 import { ClinicBookingService } from './core/clinic-booking.service.js';
+import { DailyAgendaService } from './core/daily-agenda.service.js';
 import { AgentOrchestrator } from './core/orchestrator.js';
 import { PatientReminderService } from './core/patient-reminder.service.js';
 import { PromptBuilder } from './core/prompts.js';
@@ -23,6 +24,7 @@ import {
   verifyGoogleCalendarConnection,
 } from './tools/calendar.tool.js';
 import { createClinicTools } from './tools/clinic.tool.js';
+import { createClinicalRecordTools } from './tools/clinical-record.tool.js';
 import { createMemoryTools } from './tools/memory.tool.js';
 import { createNotionTools } from './tools/notion.tool.js';
 import { createPatientTools } from './tools/patient.tool.js';
@@ -133,9 +135,11 @@ async function bootstrap(): Promise<void> {
   toolRegistry.registerMany(createSchedulerTools(schedulerManager, db));
   toolRegistry.registerMany(createVoiceTools(voiceService));
   toolRegistry.registerMany(createClinicTools());
+  toolRegistry.registerMany(createClinicalRecordTools(db));
 
   let patientReminderService: PatientReminderService | undefined;
   let clinicBookingService: ClinicBookingService | undefined;
+  let dailyAgendaService: DailyAgendaService | undefined;
 
   if (isGoogleCalendarConfigured()) {
     const calendarConfig = {
@@ -174,6 +178,17 @@ async function bootstrap(): Promise<void> {
         slotStepMinutes: env.CLINIC_SLOT_STEP_MINUTES,
         daysAhead: env.CLINIC_BOOKING_DAYS_AHEAD,
         minLeadHours: env.CLINIC_MIN_LEAD_HOURS,
+        adminChatId: env.TELEGRAM_ALLOWED_USER_IDS[0],
+      });
+
+      dailyAgendaService = new DailyAgendaService({
+        db,
+        calendarConfig,
+        sendTelegramMessage: dispatchMessage,
+        logger,
+        timezone: env.TIMEZONE,
+        cronExpression: env.DAILY_AGENDA_CRON,
+        enabled: env.ENABLE_DAILY_AGENDA,
         adminChatId: env.TELEGRAM_ALLOWED_USER_IDS[0],
       });
     }
@@ -267,6 +282,7 @@ async function bootstrap(): Promise<void> {
       voiceService,
       patientReminderService,
       clinicBookingService,
+      dailyAgendaService,
       onClearSession: (chatId) => orchestrator.clearSession('telegram', chatId),
     });
 
@@ -303,6 +319,7 @@ async function bootstrap(): Promise<void> {
 
   await schedulerManager.recoverJobs();
   patientReminderService?.start();
+  dailyAgendaService?.start();
 
   logger.info(
     {
@@ -325,6 +342,7 @@ async function bootstrap(): Promise<void> {
     try {
       schedulerManager.stopAll();
       patientReminderService?.stop();
+      dailyAgendaService?.stop();
 
       for (const adapter of channels.values()) {
         await adapter.stop();

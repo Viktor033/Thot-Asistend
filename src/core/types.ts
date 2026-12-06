@@ -195,3 +195,33 @@ export interface SentAppointmentReminderRecord {
   respondedAt: string | null;
   sentAt: string;
 }
+
+/**
+ * Clinical profile & session counter for a kinesiology patient stored in SQLite.
+ */
+export interface ClinicalRecord {
+  id: number;
+  patientKey: string;
+  patientName: string;
+  diagnosis: string | null;
+  affectedArea: string | null;
+  insurance: string | null;
+  sessionsCompleted: number;
+  sessionsTotal: number | null;
+  generalNotes: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Individual kinesiology session evolution note linked to a ClinicalRecord.
+ */
+export interface ClinicalSessionRecord {
+  id: number;
+  recordId: number;
+  sessionNumber: number | null;
+  treatment: string | null;
+  evolutionNotes: string;
+  painLevel: number | null;
+  sessionDate: string;
+}
